@@ -1326,6 +1326,10 @@ class TrajCanvas(QWidget):
             self._drag_idx = -1
             self.setCursor(Qt.ArrowCursor)
             self.update()
+            # После перемещения точки проверяем уже новое положение всех
+            # сегментов, чтобы старое сообщение об ошибке не сохранялось.
+            if hasattr(self.app_ref, '_validate_trajectory_segments'):
+                self.app_ref._validate_trajectory_segments()
             event.accept()
 
 # =====================================================================
@@ -2034,9 +2038,17 @@ class RobotTwinApp(QMainWindow):
         self._manual_mode = True   # По умолчанию MANUAL (mode_combo index=0)
         self._traj_wp_idx = 0       # текущий waypoint (откуда едем)
         self._traj_progress = 0.0   # 0.0 → 1.0 между wp[idx] и wp[idx+1]
+        self._traj_approach_active = False  # переход из текущей позиции к W1
+        self._traj_approach_progress = 0.0
+        self._traj_approach_time = 0.0
         # Физический движок MuJoCo v2 (трение, инерция, демпфирование, перебег)
         self._physics_enabled = False
         self.physics = PhysicsEngine()
+        # Энергетический монитор: интегрируем расчётную электрическую мощность.
+        self.energy_total_wh = 0.0
+        self.energy_axis_wh = [0.0, 0.0, 0.0, 0.0]
+        self.energy_peak_w = 0.0
+        self.energy_history = []
         
         self._build_ui()
         self.apply_theme()
@@ -2071,6 +2083,7 @@ class RobotTwinApp(QMainWindow):
 
         self.page_pendant = self._page_pendant()
         self.page_overview = self._page_overview()
+        self.page_energy = self._page_energy()
         self.page_traj = self._page_traj()
         self.page_rules = self._page_rules()
         self.page_scada_mnemo = self._page_scada_mnemo()
@@ -2081,6 +2094,7 @@ class RobotTwinApp(QMainWindow):
         self._all_pages = [
             ('🎮 Пульт R1C-4', self.page_pendant),
             ('🧊 Обзор 3D', self.page_overview),
+            ('⚡ Энергопотребление', self.page_energy),
             ('📐 Траектория', self.page_traj),
             ('📏 Правила и зоны', self.page_rules),
             ('🖥 SCADA Мнемо', self.page_scada_mnemo),
@@ -2228,6 +2242,320 @@ class RobotTwinApp(QMainWindow):
         if hasattr(self, 'scada_schema'): self.scada_schema.update()
         if hasattr(self, 'view_3d'): self.view_3d.update_joints(r.joints)
 
+    # ---------------- СТРАНИЦА: ЭНЕРГОПОТРЕБЛЕНИЕ ----------------
+    def _page_energy(self):
+        """Мониторинг фактической расчётной мощности и прогноз по циклу."""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+        top = QHBoxLayout()
+        top.addWidget(self._page_title('⚡', 'Энергопотребление робота'))
+        top.addStretch()
+        top.addWidget(QLabel('Модель: 48 В DC · η приводов 82% · Paux 36 Вт'))
+        lay.addLayout(top)
+
+        self.energy_tabs = QTabWidget()
+
+        # Мониторинг
+        monitor = QWidget()
+        ml = QVBoxLayout(monitor)
+        summary = QHBoxLayout()
+        self.energy_monitor_labels = {}
+        for key, title, suffix in (
+            ('power', 'Текущая мощность', ' Вт'),
+            ('total', 'Накопленная энергия', ' Вт·ч'),
+            ('peak', 'Пиковая мощность', ' Вт'),
+        ):
+            box = QGroupBox(title)
+            bl = QVBoxLayout(box)
+            value = QLabel('0.0' + suffix)
+            value.setAlignment(Qt.AlignCenter)
+            value.setStyleSheet('font-size: 20px; font-weight: bold; color: %s;' % self.colors['accent'].name())
+            bl.addWidget(value)
+            self.energy_monitor_labels[key] = value
+            summary.addWidget(box)
+        ml.addLayout(summary)
+        self.energy_axis_table = QTableWidget(4, 5)
+        self.energy_axis_table.setHorizontalHeaderLabels(['Ось', 'Ток, А', 'Мощность, Вт', 'Энергия, Вт·ч', 'Доля'])
+        self.energy_axis_table.verticalHeader().setVisible(False)
+        self.energy_axis_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        try:
+            from PyQt5.QtWidgets import QHeaderView
+            self.energy_axis_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        except Exception:
+            pass
+        ml.addWidget(self.energy_axis_table, 1)
+        mon_bottom = QHBoxLayout()
+        mon_bottom.addWidget(QLabel('Метод: P = U·I, E = ΣP·Δt; вспомогательное потребление контроллера включено.'))
+        mon_bottom.addStretch()
+        reset_btn = QPushButton('Сбросить накопленную энергию')
+        reset_btn.clicked.connect(self._reset_energy_monitor)
+        mon_bottom.addWidget(reset_btn)
+        ml.addLayout(mon_bottom)
+        self.energy_tabs.addTab(monitor, '📈 Мониторинг')
+
+        # Прогноз
+        forecast = QWidget()
+        fl = QVBoxLayout(forecast)
+        controls = QGridLayout()
+        controls.addWidget(QLabel('Источник цикла:'), 0, 0)
+        self.energy_source_combo = QComboBox()
+        self.energy_source_combo.addItems(['Текущие точки траектории', 'Код PDL2 из редактора', 'Код PDL2 ниже'])
+        controls.addWidget(self.energy_source_combo, 0, 1, 1, 2)
+        controls.addWidget(QLabel('Скорость:'), 1, 0)
+        self.energy_speed_combo = QComboBox()
+        self.energy_speed_combo.addItems(['25 %', '50 %', '75 %', '100 %'])
+        self.energy_speed_combo.setCurrentIndex(2)
+        controls.addWidget(self.energy_speed_combo, 1, 1)
+        controls.addWidget(QLabel('Полезная нагрузка, кг:'), 1, 2)
+        self.energy_payload_edit = QLineEdit('0.0')
+        controls.addWidget(self.energy_payload_edit, 1, 3)
+        fl.addLayout(controls)
+        self.energy_code_edit = QTextEdit()
+        self.energy_code_edit.setPlaceholderText('Вставьте PDL2-код с MOVEPTP/MOVELIN или MOVE LINEAR X=..., Y=..., Z=..., V=...')
+        self.energy_code_edit.setMaximumHeight(150)
+        self.energy_code_edit.setPlainText(
+            'MOVEPTP J1=0, J2=0, J3=150, J4=0, V=50;\n'
+            'MOVELIN X=500, Y=0, Z=120, V=75;\n'
+            'MOVELIN X=400, Y=200, Z=80, V=60;\n'
+            'MOVEPTP J1=0, J2=0, J3=150, J4=0, V=50;'
+        )
+        fl.addWidget(self.energy_code_edit)
+        calc_row = QHBoxLayout()
+        calc_row.addWidget(QLabel('Прогноз считается до запуска цикла по кинематической и упрощённой динамической модели.'))
+        calc_row.addStretch()
+        calc_btn = QPushButton('⚡ Рассчитать прогноз')
+        calc_btn.setDefault(True)
+        calc_btn.clicked.connect(self._calculate_energy_forecast)
+        calc_row.addWidget(calc_btn)
+        fl.addLayout(calc_row)
+        self.energy_forecast_labels = {}
+        result_row = QHBoxLayout()
+        for key, title, suffix in (
+            ('energy', 'Энергия цикла', ' Вт·ч'),
+            ('time', 'Время цикла', ' с'),
+            ('avg', 'Средняя мощность', ' Вт'),
+            ('peak', 'Пиковая мощность', ' Вт'),
+        ):
+            box = QGroupBox(title)
+            bl = QVBoxLayout(box)
+            value = QLabel('—' + suffix)
+            value.setAlignment(Qt.AlignCenter)
+            value.setStyleSheet('font-size: 18px; font-weight: bold; color: %s;' % self.colors['ok'].name())
+            bl.addWidget(value)
+            self.energy_forecast_labels[key] = value
+            result_row.addWidget(box)
+        fl.addLayout(result_row)
+        self.energy_forecast_table = QTableWidget(0, 4)
+        self.energy_forecast_table.setHorizontalHeaderLabels(['Ось', 'Энергия, Вт·ч', 'Средняя мощность, Вт', 'Доля'])
+        self.energy_forecast_table.verticalHeader().setVisible(False)
+        self.energy_forecast_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        try:
+            from PyQt5.QtWidgets import QHeaderView
+            self.energy_forecast_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        except Exception:
+            pass
+        fl.addWidget(self.energy_forecast_table, 1)
+        self.energy_forecast_status = QLabel('Введите точки или PDL2-код и нажмите «Рассчитать прогноз».')
+        self.energy_forecast_status.setStyleSheet('color: %s;' % self.colors['dim'].name())
+        fl.addWidget(self.energy_forecast_status)
+        self.energy_tabs.addTab(forecast, '🔮 Прогноз')
+        lay.addWidget(self.energy_tabs, 1)
+        return page
+
+    def _reset_energy_monitor(self):
+        self.energy_total_wh = 0.0
+        self.energy_axis_wh = [0.0, 0.0, 0.0, 0.0]
+        self.energy_peak_w = 0.0
+        self.energy_history = []
+        self._update_energy_monitor(self.get_current_robot(), 0.0)
+
+    def _update_energy_monitor(self, r, dt=0.02):
+        """Интегрировать расчётную электрическую мощность по данным осей."""
+        if r is None or not hasattr(self, 'energy_monitor_labels'):
+            return
+        voltage = 47.8
+        axis_power = []
+        for i in range(4):
+            current = r.r1c4_axes[i]['curr'] if i < len(r.r1c4_axes) else 0.0
+            power = max(0.0, voltage * max(0.0, current))
+            axis_power.append(power)
+            if dt > 0:
+                self.energy_axis_wh[i] += power * dt / 3600.0
+        aux_power = 36.0
+        total_power = sum(axis_power) + aux_power
+        if dt > 0:
+            self.energy_total_wh += total_power * dt / 3600.0
+        self.energy_peak_w = max(self.energy_peak_w, total_power)
+        self.energy_history.append((self.sim_t, total_power))
+        self.energy_history = self.energy_history[-1500:]
+        self.energy_monitor_labels['power'].setText(f'{total_power:.1f} Вт')
+        self.energy_monitor_labels['total'].setText(f'{self.energy_total_wh:.3f} Вт·ч')
+        self.energy_monitor_labels['peak'].setText(f'{self.energy_peak_w:.1f} Вт')
+        total_axis_energy = sum(self.energy_axis_wh)
+        self.energy_axis_table.setRowCount(4)
+        for i in range(4):
+            name = f'J{i + 1}'
+            current = r.r1c4_axes[i]['curr'] if i < len(r.r1c4_axes) else 0.0
+            share = (self.energy_axis_wh[i] / total_axis_energy * 100.0) if total_axis_energy else 0.0
+            values = [name, f'{current:.2f}', f'{axis_power[i]:.1f}',
+                      f'{self.energy_axis_wh[i]:.4f}', f'{share:.1f} %']
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setTextAlignment(Qt.AlignCenter)
+                self.energy_axis_table.setItem(i, col, item)
+
+    @staticmethod
+    def _energy_parse_code(code):
+        """Извлечь из PDL2 MOVEPTP/MOVELIN последовательность позиций."""
+        import re
+        points = []
+        for line in code.splitlines():
+            text = line.split('!')[0].strip()
+            if not text:
+                continue
+            joint_match = re.search(r'MOVEPTP\s+(.+?)(?:;|$)', text, re.IGNORECASE)
+            if joint_match:
+                values = dict((k.upper(), float(v.replace(',', '.'))) for k, v in
+                              re.findall(r'(J[1-4])\s*=\s*([-+]?\d+(?:[.,]\d+)?)', joint_match.group(1), re.IGNORECASE))
+                if len(values) >= 3:
+                    points.append((values.get('J1', 0.0), values.get('J2', 0.0),
+                                   values.get('J3', 0.0), values.get('J4', 0.0),
+                                   float(re.search(r'V\s*=\s*([-+]?\d+(?:[.,]\d+)?)', joint_match.group(1), re.IGNORECASE).group(1).replace(',', '.'))
+                                         if re.search(r'V\s*=\s*([-+]?\d+(?:[.,]\d+)?)', joint_match.group(1), re.IGNORECASE) else 50.0))
+                continue
+            cart_match = re.search(r'MOVE(?:LIN|\s+LINEAR)\s+(.+?)(?:;|$)', text, re.IGNORECASE)
+            if cart_match:
+                args = cart_match.group(1)
+                nums = {}
+                for key in ('X', 'Y', 'Z', 'V'):
+                    found = re.search(rf'\b{key}\s*=\s*([-+]?\d+(?:[.,]\d+)?)', args, re.IGNORECASE)
+                    if found:
+                        nums[key] = float(found.group(1).replace(',', '.'))
+                if 'X' in nums and 'Y' in nums:
+                    points.append(('cart', nums.get('X', 0.0), nums.get('Y', 0.0),
+                                   nums.get('Z', 0.0), nums.get('V', 50.0)))
+        return points
+
+    def _energy_build_cycle(self):
+        r = self.get_current_robot()
+        if r is None:
+            return [], 'Нет активного робота'
+        source = self.energy_source_combo.currentIndex()
+        if source == 0:
+            raw = [(wp['x'], wp['y'], wp['z'], wp.get('v', 50.0)) for wp in r.waypoints]
+            points = []
+            for x, y, z, v in raw:
+                ik = self._scara_ik(x, y, z)
+                if ik:
+                    points.append((*ik, float(v)))
+            return points, f'Текущие точки: {len(points)}; переход текущая позиция → W1 включён'
+        if source == 1:
+            code = self.pdl2_editor.toPlainText() if hasattr(self, 'pdl2_editor') else ''
+        else:
+            code = self.energy_code_edit.toPlainText()
+        parsed = self._energy_parse_code(code)
+        points = []
+        for item in parsed:
+            if item[0] == 'cart':
+                ik = self._scara_ik(item[1], item[2], item[3])
+                if ik:
+                    points.append((*ik, item[4]))
+            else:
+                points.append(item)
+        return points, f'PDL2: {len(points)} команд движения; переход текущая позиция → W1 включён'
+
+    def _calculate_energy_forecast(self):
+        r = self.get_current_robot()
+        points, source_text = self._energy_build_cycle()
+        if r is None or not points:
+            self.energy_forecast_status.setText('Не удалось найти траекторию: нужны точки или MOVEPTP/MOVELIN в PDL2-коде.')
+            return
+        try:
+            payload = max(0.0, float(self.energy_payload_edit.text().replace(',', '.')))
+        except ValueError:
+            payload = 0.0
+            self.energy_payload_edit.setText('0.0')
+        speed_factor = [0.25, 0.5, 0.75, 1.0][self.energy_speed_combo.currentIndex()]
+        nominal_speed = [450.0, 720.0, 1300.0, 2400.0]
+        inertia = [0.35, 0.22, 0.04, 0.01]
+        damping = [0.8, 0.6, 0.25, 0.08]
+        kt = [0.60, 0.50, 0.35, 0.15]
+        rated = [5.7, 3.1, 1.4, 1.4]
+        static = [0.45, 0.30, 12.0 + payload * 9.81, 0.08]
+        start = tuple(j['angle'] for j in r.joints[:4])
+        targets = [start] + [tuple(float(v) for v in p[:4]) for p in points]
+        samples = [([*start], 0.0)]
+        total_time = 0.0
+        for a, b, p in zip(targets[:-1], targets[1:], [points[0]] + points[:-1]):
+            durations = []
+            for i in range(4):
+                delta = abs(b[i] - a[i])
+                if i == 2:
+                    durations.append(delta / (nominal_speed[i] * speed_factor))
+                else:
+                    durations.append(math.radians(delta) / (math.radians(nominal_speed[i]) * speed_factor))
+            duration = max(0.15, max(durations, default=0.15))
+            count = max(2, int(math.ceil(duration / 0.05)))
+            for n in range(1, count + 1):
+                frac = n / count
+                samples.append(([a[i] + (b[i] - a[i]) * frac for i in range(4)], total_time + duration * frac))
+            total_time += duration
+        powers = []
+        axis_powers = []
+        prev_v = [0.0] * 4
+        prev_t = 0.0
+        for sample_index, (q, timestamp) in enumerate(samples):
+            dt = max(0.001, timestamp - prev_t)
+            # Скорость берём по соседним отсчётам построенной траектории.
+            if sample_index == 0:
+                vel = [0.0] * 4
+            else:
+                prev_q = samples[sample_index - 1][0]
+                vel = [(q[i] - prev_q[i]) / dt for i in range(4)]
+            accel = [(vel[i] - prev_v[i]) / dt for i in range(4)]
+            p_axes = []
+            for i in range(4):
+                if i == 2:
+                    force = static[i] + inertia[i] * accel[i] + damping[i] * vel[i]
+                    mech = abs(force * vel[i])
+                    current = min(rated[i], abs(force) / 80.0 + 0.2)
+                else:
+                    qvel = math.radians(vel[i])
+                    qacc = math.radians(accel[i])
+                    torque = static[i] * (1 if qvel >= 0 else -1) + inertia[i] * qacc + damping[i] * qvel
+                    mech = abs(torque * qvel)
+                    current = min(rated[i], abs(torque) / kt[i] + 0.2)
+                p_axes.append(max(0.0, mech / 0.82 + 2.0 * current))
+            axis_powers.append(p_axes)
+            powers.append(sum(p_axes) + 36.0)
+            prev_v, prev_t = vel, timestamp
+        axis_energy_j = [0.0] * 4
+        total_energy_j = 0.0
+        for k in range(1, len(samples)):
+            dt = samples[k][1] - samples[k - 1][1]
+            total_energy_j += (powers[k] + powers[k - 1]) * 0.5 * dt
+            for i in range(4):
+                axis_energy_j[i] += (axis_powers[k][i] + axis_powers[k - 1][i]) * 0.5 * dt
+        energy_wh = total_energy_j / 3600.0
+        axis_wh = [value / 3600.0 for value in axis_energy_j]
+        avg_power = total_energy_j / max(0.001, total_time)
+        peak_power = max(powers, default=0.0)
+        self.energy_forecast_labels['energy'].setText(f'{energy_wh:.3f} Вт·ч')
+        self.energy_forecast_labels['time'].setText(f'{total_time:.2f} с')
+        self.energy_forecast_labels['avg'].setText(f'{avg_power:.1f} Вт')
+        self.energy_forecast_labels['peak'].setText(f'{peak_power:.1f} Вт')
+        self.energy_forecast_table.setRowCount(4)
+        for i in range(4):
+            share = axis_energy_j[i] / total_energy_j * 100.0 if total_energy_j else 0.0
+            values = [f'J{i + 1}', f'{axis_wh[i]:.4f}', f'{axis_energy_j[i] / max(0.001, total_time):.1f}', f'{share:.1f} %']
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setTextAlignment(Qt.AlignCenter)
+                self.energy_forecast_table.setItem(i, col, item)
+        self.energy_forecast_status.setText(f'{source_text}. Учтены 4 привода, потери η=82%, Paux=36 Вт, нагрузка {payload:.1f} кг.')
+
     # ---------------- СТРАНИЦА: ПРАВИЛА И ЗОНЫ ----------------
     def _page_rules(self):
         """Отдельная вкладка для правил траектории, зон и валидации."""
@@ -2297,6 +2625,78 @@ class RobotTwinApp(QMainWindow):
         split.setSizes([400, 600])
         lay.addWidget(split, 1)
         return page
+
+    @staticmethod
+    def _segment_circle_intersection(x1, y1, x2, y2, cx, cy, radius):
+        """Проверить пересечение отрезка с кругом запретной зоны."""
+        dx, dy = x2 - x1, y2 - y1
+        length2 = dx * dx + dy * dy
+        if length2 <= 1e-9:
+            return math.hypot(x1 - cx, y1 - cy) <= radius
+        t = max(0.0, min(1.0, ((cx - x1) * dx + (cy - y1) * dy) / length2))
+        px, py = x1 + t * dx, y1 + t * dy
+        return math.hypot(px - cx, py - cy) <= radius
+
+    def _validate_trajectory_segments(self, update_label=True):
+        """Проверить не только Wn, но и весь путь между соседними waypoint-ами.
+
+        Точка может быть достижима отдельно, но прямой сегмент между двумя
+        точками может пройти через внутреннюю недостижимую область, выйти за
+        лимиты J1/J2/J3 или пересечь запретную зону.
+        """
+        r = self.get_current_robot()
+        if r is None or len(r.waypoints) < 2:
+            if update_label and hasattr(self, 'traj_path_validation_lbl'):
+                self.traj_path_validation_lbl.setText('ℹ️ Недостаточно точек для проверки сегментов')
+                self.traj_path_validation_lbl.setStyleSheet(f'color: {self.colors["dim"].name()}; padding: 4px;')
+            return []
+        issues = []
+        wps = r.waypoints
+        # Playback после последней точки возвращается к первой, поэтому
+        # проверяем и замыкающий сегмент Wn→W1.
+        for index in range(len(wps)):
+            a, b = wps[index], wps[(index + 1) % len(wps)]
+            segment_name = f'W{index + 1}→W{(index + 1) % len(wps) + 1}'
+            samples = max(20, int(math.ceil(math.hypot(b['x'] - a['x'], b['y'] - a['y']) / 10.0)))
+            segment_issue = None
+            for sample_idx in range(samples + 1):
+                fraction = sample_idx / samples
+                x = a['x'] + (b['x'] - a['x']) * fraction
+                y = a['y'] + (b['y'] - a['y']) * fraction
+                z = a['z'] + (b['z'] - a['z']) * fraction
+                ik = self._scara_ik(x, y, z)
+                if ik is None:
+                    segment_issue = f'{segment_name}: путь проходит через недостижимую область около ({x:.0f}, {y:.0f}) мм'
+                    break
+                values = (*ik, 0.0)
+                for joint, value in zip(r.joints[:4], values):
+                    if value < joint['min'] - 1e-6 or value > joint['max'] + 1e-6:
+                        segment_issue = f'{segment_name}: нарушается предел {joint["name"]} около ({x:.0f}, {y:.0f}) мм'
+                        break
+                if segment_issue:
+                    break
+            if segment_issue is None:
+                for rule in r.rules:
+                    if not rule.get('enabled') or rule.get('type') != 'zone':
+                        continue
+                    try:
+                        cx, cy, radius = [float(v) for v in rule['value'].split()]
+                    except (ValueError, KeyError):
+                        continue
+                    if self._segment_circle_intersection(a['x'], a['y'], b['x'], b['y'], cx, cy, radius):
+                        segment_issue = f'{segment_name}: пересечение запретной зоны ({cx:.0f}, {cy:.0f}), r={radius:.0f} мм'
+                        break
+            if segment_issue:
+                issues.append(segment_issue)
+
+        if update_label and hasattr(self, 'traj_path_validation_lbl'):
+            if issues:
+                self.traj_path_validation_lbl.setText('❌ Непроходимые сегменты:\n' + '\n'.join(issues))
+                self.traj_path_validation_lbl.setStyleSheet(f'color: {self.colors["err"].name()}; font-weight: bold; padding: 4px;')
+            else:
+                self.traj_path_validation_lbl.setText(f'✅ Все {len(wps)} сегментов траектории проверены: переходы достижимы')
+                self.traj_path_validation_lbl.setStyleSheet(f'color: {self.colors["ok"].name()}; font-weight: bold; padding: 4px;')
+        return issues
 
     def _validate_zones(self):
         """Валидация: проверить пересечение безопасной зоны с рабочей зоной робота (#10)."""
@@ -2701,6 +3101,10 @@ class RobotTwinApp(QMainWindow):
         self.viol_label = QLabel('Нарушений правил не обнаружено')
         self.viol_label.setStyleSheet(f'color: {self.colors["ok"].name()}; padding: 4px;')
         rll.addWidget(self.viol_label)
+        self.traj_path_validation_lbl = QLabel('Проверка сегментов траектории: выполняется...')
+        self.traj_path_validation_lbl.setWordWrap(True)
+        self.traj_path_validation_lbl.setStyleSheet(f'color: {self.colors["dim"].name()}; padding: 4px;')
+        rll.addWidget(self.traj_path_validation_lbl)
 
         split.addWidget(left)
         split.addWidget(right)
@@ -3788,6 +4192,21 @@ END_PROGRAM"""
             self.jog_grp.setEnabled(False)
             self.statusBar().showMessage('Режим AUTO: демо-анимация (синусоидальное движение)')
         elif idx == 2:  # TRAJECTORY
+            path_issues = self._validate_trajectory_segments()
+            if path_issues:
+                QMessageBox.warning(
+                    self,
+                    'Траектория недостижима',
+                    'Запуск заблокирован. Исправьте переходы между точками:\n\n' + '\n'.join(path_issues)
+                )
+                self._traj_mode = False
+                self._manual_mode = True
+                r.r1c4_mode = 'MANUAL'
+                r.r1c4_prog_status = 'STOPPED'
+                self.mode_combo.blockSignals(True)
+                self.mode_combo.setCurrentIndex(0)
+                self.mode_combo.blockSignals(False)
+                return
             self._traj_mode = True
             self._manual_mode = False
             r.r1c4_mode = 'AUTO'
@@ -3800,7 +4219,10 @@ END_PROGRAM"""
             self.jog_grp.setEnabled(False)
             self._traj_wp_idx = 0
             self._traj_progress = 0.0
-            self.statusBar().showMessage('Режим TRAJECTORY: робот следует по waypoint-ам')
+            self._traj_approach_active = True
+            self._traj_approach_progress = 0.0
+            self._traj_approach_time = 0.0
+            self.statusBar().showMessage('Режим TRAJECTORY: переход из текущей позиции к стартовой точке W1')
 
     def _jog_increment(self, name):
         """Увеличить положение сустава на один целый шаг."""
@@ -4264,22 +4686,58 @@ END_PROGRAM"""
         elif self._traj_mode and len(r.joints) >= 4:
             wps = r.waypoints
             if len(wps) >= 2:
-                idx = self._traj_wp_idx % len(wps)
-                wp_cur, wp_next = wps[idx], wps[(idx + 1) % len(wps)]
-                dist = math.hypot(wp_next['x'] - wp_cur['x'], wp_next['y'] - wp_cur['y'])
-                seg_time = max(0.1, dist / (300.0 * speed))
-                self._traj_progress += 0.02 / seg_time
-                if self._traj_progress >= 1.0:
-                    self._traj_progress = 0.0
-                    self._traj_wp_idx = (idx + 1) % len(wps)
+                if self._traj_approach_active:
+                    # Отдельный сегмент current_position -> W1. Робот не
+                    # телепортируется в начало пользовательской траектории.
+                    first = wps[0]
+                    first_ik = self._scara_ik(first['x'], first['y'], first['z'])
+                    if first_ik:
+                        target = (*first_ik, 0.0)
+                        current = [j['angle'] for j in r.joints[:4]]
+                        distances = []
+                        limits = [450.0, 720.0, 1300.0, 2400.0]
+                        for k in range(4):
+                            delta = abs(target[k] - current[k])
+                            if k == 2:
+                                distances.append(delta / limits[k])
+                            else:
+                                distances.append(math.radians(delta) / math.radians(limits[k]))
+                        if self._traj_approach_time <= 0.0:
+                            self._traj_approach_time = max(0.15, max(distances, default=0.15) / speed)
+                        self._traj_approach_progress = min(
+                            1.0, self._traj_approach_progress + 0.02 / self._traj_approach_time
+                        )
+                        for k, val in enumerate(target):
+                            j = r.joints[k]
+                            approach_val = current[k] + (val - current[k]) * self._traj_approach_progress
+                            j['target'] = max(j['min'], min(j['max'], approach_val))
+                            if not self._physics_enabled:
+                                j['angle'] = j['target']
+                        if self._traj_approach_progress >= 1.0:
+                            self._traj_approach_active = False
+                            self._traj_progress = 0.0
+                            self._traj_wp_idx = 0
+                            self.statusBar().showMessage('TRAJECTORY: стартовая позиция W1 достигнута, цикл запущен')
+                    else:
+                        self._traj_approach_active = False
+                        self.statusBar().showMessage('TRAJECTORY: W1 недостижима, переход пропущен')
+                else:
+                    idx = self._traj_wp_idx % len(wps)
+                    wp_cur, wp_next = wps[idx], wps[(idx + 1) % len(wps)]
+                    dist = math.hypot(wp_next['x'] - wp_cur['x'], wp_next['y'] - wp_cur['y'])
+                    seg_time = max(0.1, dist / (300.0 * speed))
+                    self._traj_progress += 0.02 / seg_time
+                    if self._traj_progress >= 1.0:
+                        self._traj_progress = 0.0
+                        self._traj_wp_idx = (idx + 1) % len(wps)
 
-                angles = self._traj_playback_angles(r)
-                if angles:
-                    for k, val in enumerate(angles):
-                        j = r.joints[k]
-                        j['target'] = max(j['min'], min(j['max'], val))
-                        if not self._physics_enabled:
-                            j['angle'] = j['target']
+                    angles = self._traj_playback_angles(r)
+                    if angles:
+                        for k, val in enumerate(angles):
+                            j = r.joints[k]
+                            j['target'] = max(j['min'], min(j['max'], val))
+                            if not self._physics_enabled:
+                                j['angle'] = j['target']
 
         else:  # AUTO (синус)
             for i, j in enumerate(r.joints):
@@ -4327,7 +4785,11 @@ END_PROGRAM"""
                     torque_ratio = abs(self.physics.data.ctrl[i]) / self.physics.MOTOR_FORCES[i]
                     r.r1c4_axes[i]['curr'] = round(0.3 + torque_ratio * rated_curr, 2)
                     j['load'] = max(5, min(95, torque_ratio * 65.0))
-                    j['temp'] = 34 + 3 * abs(math.sin(t * 0.1 + i)) + random.uniform(-0.2, 0.2)
+                    if self._robot_stationary:
+                        j.setdefault('rest_temp', float(j['temp']))
+                        j['temp'] = j['rest_temp']
+                    else:
+                        j['temp'] = 34 + 3 * abs(math.sin(t * 0.1 + i)) + random.uniform(-0.2, 0.2)
                     r.r1c4_axes[i]['temp'] = j['temp']
 
         elif motion_enabled:
@@ -4348,9 +4810,8 @@ END_PROGRAM"""
                 r.r1c4_axes[i]['temp'] = j['temp']
 
         else:
-            # Робот стоит, но датчики остаются живыми: небольшой шум моделирует
-            # измерения реального шкафа/приводов на удержании. Значения
-            # фиксированы, чтобы неподвижный робот не «рандомился» на экране.
+            # Робот стоит. Значения фиксированы, чтобы неподвижный робот не
+            # «рандомился» на экране.
             for i, j in enumerate(r.joints):
                 j.setdefault('rest_load', max(2.0, min(97.0, j['load'])))
                 j.setdefault('rest_temp', float(j['temp']))
@@ -4378,6 +4839,9 @@ END_PROGRAM"""
             r.current_a = getattr(r, 'rest_current_a', r.current_a)
             r.rest_vacuum = r.vacuum
             r.rest_current_a = r.current_a
+
+        # Энергия интегрируется независимо от того, открыта ли вкладка.
+        self._update_energy_monitor(r, 0.02)
         
         if r.cycle_progress < 1.0:
             r.cycles_done += 1
@@ -4472,7 +4936,7 @@ END_PROGRAM"""
 
         # Обновить SCADA-мнемосхему — только если её вкладка активна
         # (или откреплена). Раньше update вызывался ДВАЖДЫ за тик (#3 — убираем дубль).
-        is_mnemo_visible = (cur_idx == 4)  # SCADA Мнемо
+        is_mnemo_visible = (self.nav_bar.currentWidget() is self.page_scada_mnemo)
         for w in getattr(self, '_detached_windows', []):
             if w.page_widget is self.page_scada_mnemo:
                 is_mnemo_visible = True
@@ -4640,6 +5104,7 @@ END_PROGRAM"""
                 if kcol == 0: item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                 self.traj_table.setItem(i, kcol, item)
         self._loading_table = False
+        self._validate_trajectory_segments()
 
     def _table_edited(self, item):
         if self._loading_table: return
@@ -4681,6 +5146,7 @@ END_PROGRAM"""
             self._load_traj_table()
             return
         self.traj_canvas.update()
+        self._validate_trajectory_segments()
 
     def add_waypoint(self):
         r = self.get_current_robot()
