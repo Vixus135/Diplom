@@ -9,6 +9,25 @@ The joint units are ROS SI units:
 - A1/A2/A4: radians;
 - A3: metres, with the controller mapping `-50 ... +150 mm` represented as `-0.050 ... +0.150 m`.
 
+## Windows and Pixi
+
+The supported Windows setup uses Pixi and RoboStack Humble. It does not require
+`apt`, `/opt/ros`, Bash, Docker, or a system ROS installation.
+
+From Windows PowerShell:
+
+```powershell
+winget install prefix-dev.pixi
+pixi install
+pixi run ros2-control-check
+```
+
+The manifest targets `win-64` and pins the ROS distribution family through the
+`robostack-humble` channel. Pixi must generate or refresh `pixi.lock` on a
+machine where Pixi is installed. The Linux audit sandbox used for this review
+does not contain the Pixi executable, so lock regeneration and a native Windows
+install were not executed here.
+
 Recommended bring-up order:
 
 1. Validate the Xacro and joint limits with `check_urdf` and the ros2_control parser.
@@ -16,3 +35,7 @@ Recommended bring-up order:
 3. Verify `/joint_states`, TF, limit handling and data timestamps.
 4. Add a read-only R1C-4 adapter and compare its state against the mock path.
 5. Keep `ForwardCommandController` disabled for physical hardware until command authorization, mode selection, E-stop, STO and fault reset are reviewed.
+
+The checked-in Xacro uses `mock_components/GenericSystem` for configuration
+validation only. It is not a production Windows driver and it does not send
+commands to the R1C-4 controller.

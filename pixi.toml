@@ -12,7 +12,7 @@ name = "robot-control-app"
 version = "0.1.0"
 description = "COMAU REBEL S6-0.75 control app: PyQt5 + 3D + ROS2 (нативный rclpy) + SQLite"
 authors = ["Your Name <you@example.com>"]
-channels = ["robostack-staging", "conda-forge"]
+channels = ["robostack-humble", "conda-forge"]
 platforms = ["win-64", "linux-64", "osx-64", "osx-arm64"]
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -40,6 +40,13 @@ ros-humble-rosbridge-suite = "*"   # опционально, для веб-кл�
 ros-humble-tf2-ros = "*"
 ros-humble-robot-state-publisher = "*"
 ros-humble-action-msgs = "*"
+# ros2_control / ros2_controllers have win-64 RoboStack builds.
+ros-humble-ros2-control = "*"
+ros-humble-ros2-controllers = "*"
+ros-humble-controller-manager = "*"
+ros-humble-joint-state-broadcaster = "*"
+ros-humble-forward-command-controller = "*"
+ros-humble-xacro = "*"
 
 # === Парсинг DSL траектории ===
 lark = "*"               # LALR-парсер для траекторий
@@ -87,8 +94,9 @@ start-with-mock = "python scripts/start_with_mock.py"
 
 # === ROS2 ===
 start-bridge = "ros2 launch rosbridge_server rosbridge_websocket_launch.xml port:=9090"
-mock-driver = "python ./ros2/nodes/mock_driver.py"
-start-stack = "ros2 launch ./ros2/launch/rebel_s6_stack.launch.py"
+mock-driver = "python ros2/nodes/mock_driver.py"
+start-stack = "ros2 launch ros2/launch/rebel_s6_stack.launch.py"
+ros2-control-check = "python tools/check_ros2_control_files.py"
 topics = "ros2 topic list"
 nodes = "ros2 node list"
 
@@ -106,12 +114,13 @@ clean = "python -c \"import shutil, os; [shutil.rmtree(d, ignore_errors=True) fo
 # ─────────────────────────────────────────────────────────────────────────────
 #
 # 1. Установи Pixi (один раз):
-#      Windows: winget install prefix-dev.pixi
-#      Mac/Linux: curl -fsSL https://pixi.sh/install.sh | sh
+#      Windows PowerShell: winget install prefix-dev.pixi
+#      macOS/Linux: curl -fsSL https://pixi.sh/install.sh | sh
 #
-# 2. В папке проекта:
-#      pixi install           # поставить ROS2 + Python + PyQt5 (~2 ГБ)
-#      pixi run init-db        # создать SQLite-БД
+# 2. В PowerShell из папки проекта:
+#      pixi install           # ROS 2 Humble + ros2_control + Python + PyQt5
+#      pixi run ros2-control-check
+#      pixi run init-db       # создать SQLite-БД
 #
 # 3. Запуск приложения:
 #      pixi run app
