@@ -34,11 +34,12 @@ MAX_REACH = L1 + L2  # 749 ≈ 750 мм
 # J3 geometry calibration.
 # The supplied min/nominal/max STL files contain identical vertex geometry,
 # so the only defensible default is a full 200 mm controller stroke around
-# the nominal CAD pose.  Positive controller J3 moves the spindle downward.
+# the nominal CAD pose.  The COMAU manual defines -50 mm as the lower end
+# and +150 mm as the upper end of Axis 3.  Positive controller J3 moves up.
 J3_CONTROLLER_MIN_MM = -50.0
 J3_CONTROLLER_MAX_MM = 150.0
 J3_VISUAL_REFERENCE_MM = 0.0
-J3_VISUAL_SIGN = -1.0
+J3_VISUAL_SIGN = 1.0
 
 
 def j3_visual_offset_m(controller_position_mm):
@@ -802,8 +803,8 @@ class Robot3DView(gl.GLViewWidget if _3D_AVAILABLE else QWidget):
         T_r1 = self._T_rot_z(j1)
         T_r2 = self._T_rot_z(j2)
         # J3 — вертикальный ход шарико-винтовой передачи (Axis 3 в REBEL S6).
-        # Positive controller J3 moves the spindle downward, therefore
-        # j3_visual_offset_m() returns a negative world-Z translation.
+        # The manual defines J3=-50 mm as down and J3=+150 mm as up.
+        # Therefore positive controller J3 produces positive world-Z motion.
         T_r3 = self._T_translation([0, 0, j3_m])
         T_r4 = self._T_rot_z(j4)
 
