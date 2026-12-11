@@ -30,6 +30,31 @@ from datetime import datetime
 L1 = 428.0  # мм — расстояние J1→J2 (base arm + 2 spacers × 150мм)
 L2 = 321.0  # мм — расстояние J2→J3 (wrist arm)
 MAX_REACH = L1 + L2  # 749 ≈ 750 мм
+
+# J3 geometry calibration.
+# The supplied min/nominal/max STL files contain identical vertex geometry,
+# so the only defensible default is a full 200 mm controller stroke around
+# the nominal CAD pose.  Positive controller J3 moves the spindle downward.
+J3_CONTROLLER_MIN_MM = -50.0
+J3_CONTROLLER_MAX_MM = 150.0
+J3_VISUAL_REFERENCE_MM = 0.0
+J3_VISUAL_SIGN = -1.0
+
+
+def j3_visual_offset_m(controller_position_mm):
+    """Return the signed visual translation of J3 from the nominal CAD pose.
+
+    The function deliberately keeps the controller scale at 1:1.  A measured
+    affine calibration can replace it once distinct endpoint geometry or
+    metrology data is supplied.
+    """
+    position = float(controller_position_mm)
+    if not (J3_CONTROLLER_MIN_MM <= position <= J3_CONTROLLER_MAX_MM):
+        raise ValueError(
+            f'J3 position {position} mm is outside '
+            f'[{J3_CONTROLLER_MIN_MM}, {J3_CONTROLLER_MAX_MM}] mm'
+        )
+    return J3_VISUAL_SIGN * (position - J3_VISUAL_REFERENCE_MM) / 1000.0
 from string import Template
 from pathlib import Path
 
@@ -741,11 +766,10 @@ class Robot3DView(gl.GLViewWidget if _3D_AVAILABLE else QWidget):
         j2 = math.radians(angles.get('J2', {}).get('angle', 0.0))
         j3_mm = angles.get('J3', {}).get('angle', 0.0)
 
-        # Визуальная калибровка:
-        # J3=-50  -> -120 мм
-        # J3=+150 -> +28 мм
-        # Коэффициент 0.74 сжимает визуальный ход
-        j3_m = ((j3_mm + 50.0) * 0.74 - 133.0) / 1000.0
+        # The supplied min/nominal/max STL files have identical vertices.
+        # Use the explicit signed 200 mm controller stroke until endpoint
+        # metrology or distinct endpoint meshes are supplied.
+        j3_m = j3_visual_offset_m(j3_mm)
         j4 = math.radians(angles.get('J4', {}).get('angle', 0.0))
 
         # Throttle: пропускать кадр, если углы почти не изменились.
@@ -778,9 +802,8 @@ class Robot3DView(gl.GLViewWidget if _3D_AVAILABLE else QWidget):
         T_r1 = self._T_rot_z(j1)
         T_r2 = self._T_rot_z(j2)
         # J3 — вертикальный ход шарико-винтовой передачи (Axis 3 в REBEL S6).
-        # По спецификации COMAU: при увеличении J3 инструмент выдвигается ВНИЗ
-        # (стандартное соглашение SCARA). Раньше было +j3_m — link4 «вылетал»
-        # вверх из колонны link2. Теперь -j3_m — корректно выдвигается вниз.
+        # Positive controller J3 moves the spindle downward, therefore
+        # j3_visual_offset_m() returns a negative world-Z translation.
         T_r3 = self._T_translation([0, 0, j3_m])
         T_r4 = self._T_rot_z(j4)
 
