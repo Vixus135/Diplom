@@ -39,3 +39,14 @@ Recommended bring-up order:
 The checked-in Xacro uses `mock_components/GenericSystem` for configuration
 validation only. It is not a production Windows driver and it does not send
 commands to the R1C-4 controller.
+
+The desktop application exposes three visible runtime states: `SIMULATION`,
+`REAL ROBOT (READ-ONLY)`, and `REAL ROBOT (SUPERVISED COMMAND — LOCKED)`. The
+third state is an architectural boundary only; it starts no physical command
+publisher and keeps Servo On blocked until a reviewed R1C-4 adapter and safety
+chain exist. SCADA views are implemented in `scada_system.py` and label model
+estimates as `SIMULATED` while unavailable controller telemetry is `UNKNOWN`.
+
+See `docs/ros2_comau_rebel_s6_connection_guide.md` for the Windows/Pixi bring-up
+sequence, teach-pendant checks, local-network topology, and the conditions for a
+future read-only adapter.

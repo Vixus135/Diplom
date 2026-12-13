@@ -17,9 +17,9 @@
 ```
 base_link (fixed, Z=0..732 мм)
   └── joint1 (revolute Z, pivot@0,0,700) → link1 (плечо 1, 595 мм)
-        └── joint2 (revolute Z, pivot@461,0,700) → link2 (плечо 2, 405 мм)
-              └── joint3 (prismatic Z, pivot@807,0,520) → link3 (Z-слайдер, ход 200 мм)
-                    └── joint4 (revolute Z, pivot@807,0,340) → link4 (шпиндель, 410 мм)
+        └── joint2 (revolute Z, pivot@471,0,700) → link2 (плечо 2, 405 мм)
+              └── joint3 (prismatic Z, pivot@750.007,0,400) → link3 (Z-слайдер, ход 200 мм)
+                    └── joint4 (revolute Z, pivot@750.007,0,211) → link4 (шпиндель, 410 мм)
 ```
 
 Досягаемость по X ≈ 770 мм — совпадает с моделью S6-**0.75** (750 мм номинал).
@@ -98,9 +98,9 @@ model.setJointPositions([45, -30, 0, 0]);  // deg
 | Joint | pivotWorld (м) | Источник |
 |---|---|---|
 | joint1 | (0, 0, 0.700) | верх базы (Z_max базы = 732 мм) |
-| joint2 | (0.461, 0, 0.700) | конец link1 по X (528 мм) − половина ширины |
-| joint3 | (0.807, 0, 0.520) | конец link2 по X (807 мм), Z ниже |
-| joint4 | (0.807, 0, 0.340) | низ Z-слайдера |
+| joint2 | (0.471, 0, 0.700) | активная calibration correction +10 мм от исходных 0.461 |
+| joint3 | (0.7500072, 0, 0.400) | bbox centre link4 STL, nominal frame после Z -120 мм |
+| joint4 | (0.7500072, 0, 0.211) | bbox centre spindle/link4 STL после Z -120 мм |
 
 Чтобы получить **точные** значения:
 1. Запросить D-H таблицу у COMAU (через дистрибьютора).

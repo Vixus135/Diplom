@@ -12,11 +12,15 @@
       <body name="link1" pos="0 0 0">
         <joint name="J1" type="hinge" axis="0 0 1" range="-2.3038 2.3038" />
         <geom type="capsule" fromto="0 0 0 0.461 0 0" size="0.065" rgba="0.95 0.55 0.1 1" />
-        <body name="link2" pos="0.461 0 0">
+        <!-- Active J2 calibration: x=0.471 m. -->
+        <body name="link2" pos="0.471 0 0">
           <joint name="J2" type="hinge" axis="0 0 1" range="-2.618 2.618" />
           <geom type="box" size="0.173 0.06 0.10" pos="0.173 0 0" rgba="0.95 0.55 0.1 1" />
-          <body name="axis3" pos="0.346 0 0">
-            <joint name="J3" type="slide" axis="0 0 -1" range="-0.05 0.15" />
+          <!-- link4 bbox centre x=0.7500072 m: relative to corrected J2 x=0.471 m. -->
+          <!-- The nominal J3/J4 frame is lowered by 120 mm for current CAD calibration. -->
+          <body name="axis3" pos="0.2790072 0 -0.120">
+            <!-- COMAU manual §2.5.2 Table 2.2: J3=-50 mm down, +150 mm up. -->
+            <joint name="J3" type="slide" axis="0 0 1" range="-0.05 0.15" />
             <geom type="cylinder" size="0.012 0.175" rgba="0.3 0.3 0.32 1" />
             <body name="tool" pos="0 0 -0.175">
               <joint name="J4" type="hinge" axis="0 0 1" range="-47.1239 47.1239" />
