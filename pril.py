@@ -19,6 +19,7 @@ import json
 import csv
 import math
 import random
+import time
 from datetime import datetime
 
 # =====================================================================
@@ -4563,15 +4564,36 @@ END_PROGRAM"""
         runtime_snapshot = self.control_arbiter.snapshot()
         real_read_only = runtime_snapshot['mode'] is OperatingMode.REAL_READ_ONLY
         live_sync = runtime_snapshot['mode'] is OperatingMode.REAL_LIVE_SYNC
+
+        # ROS2 watchdog: do not treat the last received sample as live forever.
+        # 0.5 s without a new sample => STALE; 2 s => DISCONNECTED.
+        ros_snapshot = self.ros_state_worker.latest
+        ros_age_s = None
+        if ros_snapshot is not None:
+            ros_age_s = max(0.0, time.time() - ros_snapshot.stamp_s)
+        ros_fresh = ros_snapshot is not None and ros_age_s <= 0.5
+        ros_connected = ros_snapshot is not None and ros_age_s <= 2.0
+
         motion_enabled = (
             runtime_snapshot['mode'] is OperatingMode.SIMULATION
             and bool(r.r1c4_estop)
             and not self._hold_active
         )
         if real_read_only:
-            ros_snapshot = self.ros_state_worker.latest
-            if ros_snapshot:
-                by_name = {name: pos for name, pos in zip(ros_snapshot.names, ros_snapshot.positions)}
+            if ros_fresh:
+                # ROS publisher names (joint_a1..joint_a4) are normalized to the
+                # GUI model names (J1..J4). ROS uses radians/metres; conversion
+                # to the model's degrees/mm happens below.
+                ros_to_model = {
+                    'joint_a1': 'J1',
+                    'joint_a2': 'J2',
+                    'joint_a3': 'J3',
+                    'joint_a4': 'J4',
+                }
+                by_name = {
+                    ros_to_model.get(name, name): pos
+                    for name, pos in zip(ros_snapshot.names, ros_snapshot.positions)
+                }
                 for j in r.joints:
                     if j['name'] not in by_name:
                         continue
@@ -4590,9 +4612,20 @@ END_PROGRAM"""
         elif live_sync:
             # Feedback may still update the twin, but no command path is
             # enabled until a reviewed transport adapter is attached.
-            ros_snapshot = self.ros_state_worker.latest
-            if ros_snapshot:
-                by_name = {name: pos for name, pos in zip(ros_snapshot.names, ros_snapshot.positions)}
+            if ros_fresh:
+                # ROS publisher names (joint_a1..joint_a4) are normalized to the
+                # GUI model names (J1..J4). ROS uses radians/metres; conversion
+                # to the model's degrees/mm happens below.
+                ros_to_model = {
+                    'joint_a1': 'J1',
+                    'joint_a2': 'J2',
+                    'joint_a3': 'J3',
+                    'joint_a4': 'J4',
+                }
+                by_name = {
+                    ros_to_model.get(name, name): pos
+                    for name, pos in zip(ros_snapshot.names, ros_snapshot.positions)
+                }
                 for j in r.joints:
                     if j['name'] not in by_name:
                         continue
@@ -4798,7 +4831,22 @@ END_PROGRAM"""
         warn = any(j['load'] >= 70 or j['temp'] > 40 for j in r.joints)
         
         if real_read_only:
-            r.status = 'READ-ONLY: ROS 2 telemetry' if self.ros_state_worker.latest else 'READ-ONLY: ожидание /joint_states'
+            if ros_snapshot is None:
+                telemetry_status = 'WAITING /joint_states'
+                r.status = 'READ-ONLY: ожидание /joint_states'
+            elif not ros_connected:
+                telemetry_status = f'DISCONNECTED ({ros_age_s:.1f}s)'
+                r.status = 'READ-ONLY: DISCONNECTED'
+            elif not ros_fresh:
+                telemetry_status = f'STALE ({ros_age_s:.1f}s)'
+                r.status = 'READ-ONLY: STALE telemetry'
+            else:
+                telemetry_status = f'LIVE ({ros_age_s:.2f}s)'
+                r.status = 'READ-ONLY: ROS 2 telemetry'
+            if hasattr(self, 'runtime_status_lbl'):
+                self.runtime_status_lbl.setText(
+                    f'REAL ROBOT / READ-ONLY / {telemetry_status}'
+                )
             r.r1c4_prog_status = 'FEEDBACK ONLY'
             col = self.colors['accent']
         elif live_sync:
@@ -4818,8 +4866,34 @@ END_PROGRAM"""
         self.ov_status.setText(f'● {r.status}')
         self.ov_status.setStyleSheet(f'color: {col.name()}; font-weight: bold;')
         if hasattr(self, 'st_status'):
-            self.st_status.setText('🔴 E-STOP' if not r.r1c4_estop else ('🔴 ПЕРЕГРУЗКА' if crit else '🟢 ОНЛАЙН'))
-            self.st_status.setStyleSheet(f'color: {col.name()}; font-weight: bold; font-size: 11px; padding: 0 10px;')
+            if real_read_only:
+                # In read-only mode this indicator is about ROS2 telemetry,
+                # not the simulated E-stop flag.
+                if ros_snapshot is None:
+                    bottom_status = '⚪ WAITING /joint_states'
+                    bottom_color = self.colors['dim']
+                elif not ros_connected:
+                    bottom_status = '🔴 DISCONNECTED'
+                    bottom_color = self.colors['err']
+                elif not ros_fresh:
+                    bottom_status = '🟡 STALE TELEMETRY'
+                    bottom_color = self.colors['warn']
+                else:
+                    bottom_status = '🟢 ROS2 LIVE'
+                    bottom_color = self.colors['ok']
+            elif live_sync:
+                bottom_status = '🟡 LIVE SYNC LOCKED'
+                bottom_color = self.colors['warn']
+            else:
+                bottom_status = '🔴 E-STOP' if not r.r1c4_estop else (
+                    '🔴 ПЕРЕГРУЗКА' if crit else '🟢 SIMULATION ONLINE'
+                )
+                bottom_color = col
+            self.st_status.setText(bottom_status)
+            self.st_status.setStyleSheet(
+                f'color: {bottom_color.name()}; font-weight: bold; '
+                'font-size: 11px; padding: 0 10px;'
+            )
             self.st_batt.setText(f'🔋 {r.battery:.0f} %')
         
         # Обновление UI R1C-4

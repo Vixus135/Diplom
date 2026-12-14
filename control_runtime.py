@@ -81,7 +81,11 @@ class CommandArbiter:
         with self._lock:
             if self._estop:
                 raise RuntimeError("motion rejected: E-stop is active")
-            if self._mode is OperatingMode.REAL_COMMAND:
+            if self._mode is OperatingMode.SIMULATION:
+                # MuJoCo is the local command sink.  Simulation must not be
+                # blocked by the physical-servo interlock.
+                pass
+            elif self._mode is OperatingMode.REAL_COMMAND:
                 self._require_owner(owner)
                 if not self._servo_on:
                     raise RuntimeError("motion rejected: servo is off")
