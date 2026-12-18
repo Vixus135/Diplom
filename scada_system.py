@@ -18,7 +18,7 @@ MOTORS = (
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QGroupBox,
+    QWidget, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QGroupBox,
     QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView,
 )
 
@@ -36,6 +36,8 @@ class ScadaSystemMixin:
         top = QHBoxLayout()
         self.scada_title = self._page_title('🖥', 'SCADA — мнемосхема оборудования REBEL S6')
         top.addWidget(self.scada_title)
+        self.scada_switch = QPushButton("Паспорта осей  →")
+        top.addWidget(self.scada_switch)
         top.addStretch()
         self.scada_sync = QLabel('MuJoCo · модель')
         self.scada_sync.setWordWrap(True)
@@ -48,6 +50,7 @@ class ScadaSystemMixin:
         lay.addLayout(self.alarm_strip)
 
         self.scada_schema = self.ScadaSchemaCanvas(self)
+        self.scada_switch.clicked.connect(self.scada_schema.toggle_view)
         lay.addWidget(self.scada_schema, 1)
         return page
 

@@ -169,3 +169,29 @@ def test_scada_source_and_gap(window):
     w.runtime_mode_combo.setCurrentIndex(0)
     w.sim_tick()
     assert len(history)==1 and 'MuJoCo' in w.scada_sync.text()
+
+
+def test_scada_overview_links(window):
+    from PyQt5.QtTest import QTest
+    w=window
+    w.sim_tick()
+    panel=w.scada_schema
+    assert panel.overview
+    for width,group in ((780,'drive_hits'),(1210,'rows'),(1420,'joint_hits')):
+        for index in range(4):
+            panel.resize(width,620)
+            assert not panel.grab().isNull()
+            rect=getattr(panel,group)[index]
+            assert panel.rect().contains(rect.toAlignedRect())
+            QTest.mouseClick(panel,pril.Qt.LeftButton,pos=rect.center().toPoint())
+            assert not panel.overview and panel.selected==index
+            assert 'Общая схема' in w.scada_switch.text()
+            QTest.keyClick(panel,pril.Qt.Key_Escape)
+            assert panel.overview
+    QTest.keyClick(panel,pril.Qt.Key_Return)
+    assert not panel.overview
+    w.scada_switch.click()
+    assert panel.overview
+    w.runtime_mode_combo.setCurrentIndex(1)
+    w.sim_tick()
+    assert not w._fresh and not panel.grab().isNull()

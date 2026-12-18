@@ -7,6 +7,7 @@ from PyQt5.QtGui import QColor, QFontMetricsF, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QWidget
 from control_runtime import OperatingMode
 from scada_system import MOTORS
+from scada_overview import draw_cell
 
 # Commissioning records from the ACOPOS export, not live device discovery.
 AXES = (
@@ -28,9 +29,13 @@ class ScadaSchemaCanvas(QWidget):
         self.rows = []
         self.history = deque(maxlen=400)
         self.source = None
-        self.setMinimumSize(720, 605)
+        self.overview = True
+        self.joint_hits = []
+        self.drive_hits = []
+        self.hover = None
+        self.setMinimumSize(720, 440)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setAccessibleName('Контуры приводов. Стрелки вверх и вниз выбирают ось.')
+        self.setAccessibleName('Общая схема. Стрелками выберите ось, Enter откроет паспорт, Esc вернёт схему.')
         self.setMouseTracking(True)
 
     def sample(self, robot):
@@ -47,25 +52,56 @@ class ScadaSchemaCanvas(QWidget):
                        for a in robot.r1c4_axes)
         self.history.append((now, values))
 
+    def toggle_view(self):
+        self.overview = not self.overview
+        self.app.scada_switch.setText('Паспорта осей  →' if self.overview else '←  Общая схема')
+        self.rows = []
+        self.joint_hits = []
+        self.drive_hits = []
+        self.hover = None
+        self._size_panel()
+        self.update()
+
+    def _size_panel(self):
+        self.setMinimumHeight(440 if self.overview else 460 if self.width() >= 1090 else 605)
+
     def resizeEvent(self, event):
-        self.setMinimumHeight(460 if event.size().width() >= 1090 else 605)
+        self._size_panel()
         super().resizeEvent(event)
 
+    def hit(self, pos):
+        for group in (self.rows, self.joint_hits, self.drive_hits):
+            for i, rect in enumerate(group):
+                if rect.contains(pos):
+                    return i
+        return None
+
     def mouseMoveEvent(self, event):
-        hit = any(rect.contains(event.pos()) for rect in self.rows)
-        self.setCursor(Qt.PointingHandCursor if hit else Qt.ArrowCursor)
+        self.hover = self.hit(event.pos())
+        self.setCursor(Qt.PointingHandCursor if self.hover is not None else Qt.ArrowCursor)
+        self.update()
+
+    def leaveEvent(self, event):
+        self.hover = None
+        self.update()
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event):
-        for i, rect in enumerate(self.rows):
-            if rect.contains(event.pos()):
-                self.selected = i
-                self.update()
-                return
+        i = self.hit(event.pos())
+        if i is not None and event.button()==Qt.LeftButton:
+            self.selected = i
+            if self.overview:
+                self.toggle_view()
+            self.update()
 
     def keyPressEvent(self, event):
-        if event.key() in (Qt.Key_Down, Qt.Key_Up):
-            self.selected = (self.selected + (1 if event.key()==Qt.Key_Down else -1)) % 4
+        if event.key() in (Qt.Key_Down, Qt.Key_Up, Qt.Key_Left, Qt.Key_Right):
+            step = 1 if event.key() in (Qt.Key_Down, Qt.Key_Right) else -1
+            self.selected = (self.selected + step) % 4
             self.update()
+        elif (self.overview and event.key() in (Qt.Key_Return,Qt.Key_Enter)) or (
+                not self.overview and event.key()==Qt.Key_Escape):
+            self.toggle_view()
         else:
             super().keyPressEvent(event)
 
@@ -75,8 +111,13 @@ class ScadaSchemaCanvas(QWidget):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        self._paint(p, robot)
-        p.end()
+        try:
+            if self.overview:
+                draw_cell(self, p, robot, AXES)
+            else:
+                self._paint(p, robot)
+        finally:
+            p.end()
 
     def _paint(self, p, robot):
         c = dict(self.colors)
