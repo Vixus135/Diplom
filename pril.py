@@ -1,19 +1,8 @@
-"""
-Robot Digital Twin Manager v3.5 — ВЕРСИЯ 2 (MuJoCo)
-COMAU Rebel-S6-0.75 Digital Twin + R1C-4 Controller.
-
-ВЕРСИЯ 2: физический движок заменён на MuJoCo (высокопроизводительный
-физический движок от DeepMind, развивается из оригинального движка Roboti).
-Преимущества над PyBullet:
-  • Быстрее и точнее (Constraint solver на основе CVXOPT)
-  • Конфликт-резолвер «MujocoLib» решает контактные силы аналитически, а не итеративно
-  • Поддержка мягких контактов (LCP / Newton)
-  • Встроенная поддержка морфологии (несколько тел в одном XML через <include>)
-  • Лучше для управления (control) — есть actuator types: position, velocity, motor, muscle
-
-Файл идентичен pril.py, за исключением класса PhysicsEngine — теперь он использует MuJoCo.
-Версия 1 (PyBullet) остаётся в файле pril.py.
-"""
+"""COMAU Rebel-S6-0.75 · автономная симуляция MuJoCo, ограниченный PDL-2."""
+from __future__ import annotations
+import re
+from PyQt5.QtWidgets import QScrollArea, QHeaderView, QBoxLayout
+from PyQt5.QtCore import QEvent
 import sys
 import json
 import csv
@@ -68,8 +57,529 @@ def j3_visual_offset_m(controller_position_mm):
     return J3_VISUAL_SIGN * (position - J3_VISUAL_REFERENCE_MM) / 1000.0
 from string import Template
 from pathlib import Path
-from control_runtime import CommandArbiter, OperatingMode, Ros2ReadOnlyWorker
-from scada_system import ScadaSystemMixin
+# Bundled control and SCADA support for standalone deployment.
+
+from dataclasses import dataclass
+from enum import Enum
+import threading
+import time
+from typing import Callable, Iterable, Optional, Sequence
+
+
+class OperatingMode(str, Enum):
+    SIMULATION = "simulation"
+    REAL_READ_ONLY = "real_read_only"
+    REAL_SUPERVISED = "real_supervised"
+    REAL_LIVE_SYNC = "real_live_sync"
+    # Compatibility name retained for future validated transport work.
+    REAL_COMMAND = "real_command"
+
+
+@dataclass(frozen=True)
+class JointStateSnapshot:
+    names: tuple[str, ...]
+    positions: tuple[float, ...]
+    velocities: tuple[float, ...]
+    efforts: tuple[float, ...]
+    stamp_s: float
+
+
+class CommandArbiter:
+    """Single-writer policy shared by the pendant and runtime backends."""
+
+    def __init__(self, joint_names: Iterable[str]):
+        self._joint_names = tuple(joint_names)
+        self._lock = threading.RLock()
+        self._mode = OperatingMode.SIMULATION
+        self._servo_on = False
+        self._estop = False
+        self._owner: Optional[str] = None
+        self._targets = {name: 0.0 for name in self._joint_names}
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "mode": self._mode,
+                "servo_on": self._servo_on,
+                "estop": self._estop,
+                "owner": self._owner,
+                "targets": dict(self._targets),
+            }
+
+    def set_mode(self, mode: OperatingMode, owner: str) -> None:
+        with self._lock:
+            if (self._servo_on and mode is not OperatingMode.SIMULATION
+                    and self._owner not in (None, owner)):
+                raise RuntimeError(f"command authority is owned by {self._owner}")
+            self._mode = mode
+            self._owner = None if mode is OperatingMode.SIMULATION else owner
+            if mode is not OperatingMode.REAL_COMMAND:
+                self._servo_on = False
+
+    def set_servo(self, enabled: bool, owner: str) -> None:
+        with self._lock:
+            self._require_owner(owner)
+            if enabled and (self._estop or self._mode is not OperatingMode.REAL_COMMAND):
+                raise RuntimeError("servo-on requires REAL_COMMAND mode with E-stop reset")
+            self._servo_on = bool(enabled)
+
+    def set_estop(self, active: bool) -> None:
+        with self._lock:
+            self._estop = bool(active)
+            if self._estop:
+                self._servo_on = False
+
+    def set_targets(self, values: Sequence[float], owner: str) -> tuple[float, ...]:
+        with self._lock:
+            if self._estop:
+                raise RuntimeError("motion rejected: E-stop is active")
+            if self._mode is OperatingMode.REAL_COMMAND:
+                self._require_owner(owner)
+                if not self._servo_on:
+                    raise RuntimeError("motion rejected: servo is off")
+            else:
+                raise RuntimeError(
+                    f"motion rejected: {self._mode.name} has no validated command transport"
+                )
+            if len(values) != len(self._joint_names):
+                raise ValueError("joint target count does not match the configured robot")
+            self._targets = dict(zip(self._joint_names, map(float, values)))
+            return tuple(self._targets[name] for name in self._joint_names)
+
+    def _require_owner(self, owner: str) -> None:
+        if self._owner not in (None, owner):
+            raise RuntimeError(f"command authority is owned by {self._owner}")
+        self._owner = owner
+
+
+class Ros2ReadOnlyWorker:
+    """Optional rclpy worker that only subscribes to sensor state."""
+
+    def __init__(self, topic: str = "/joint_states", on_state: Optional[Callable[[JointStateSnapshot], None]] = None):
+        self.topic = topic
+        self.on_state = on_state
+        self._lock = threading.Lock()
+        self._latest: Optional[JointStateSnapshot] = None
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self.error: Optional[str] = None
+
+    @property
+    def latest(self) -> Optional[JointStateSnapshot]:
+        with self._lock:
+            return self._latest
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="ros2-joint-state", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout_s: float = 2.0) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout_s)
+        self._thread = None
+
+    def _run(self) -> None:
+        try:
+            import rclpy
+            from rclpy.executors import SingleThreadedExecutor
+            from sensor_msgs.msg import JointState
+        except ImportError as exc:
+            self.error = f"ROS 2 read-only worker unavailable: {exc}"
+            return
+
+        rclpy.init(args=None)
+        node = rclpy.create_node("rebel_s6_joint_state_reader")
+        executor = SingleThreadedExecutor()
+
+        def callback(msg: JointState) -> None:
+            stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            if stamp <= 0:
+                stamp = time.time()
+            snapshot = JointStateSnapshot(
+                tuple(msg.name), tuple(msg.position), tuple(msg.velocity), tuple(msg.effort), stamp
+            )
+            with self._lock:
+                self._latest = snapshot
+            if self.on_state:
+                self.on_state(snapshot)
+
+        node.create_subscription(JointState, self.topic, callback, 10)
+        executor.add_node(node)
+        try:
+            while rclpy.ok() and not self._stop.is_set():
+                executor.spin_once(timeout_sec=0.05)
+        finally:
+            executor.remove_node(node)
+            node.destroy_node()
+            rclpy.shutdown()
+
+
+
+import math
+import random
+
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QGroupBox,
+    QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView,
+)
+
+
+class ScadaSystemMixin:
+    """SCADA pages mixed into ``RobotTwinApp``."""
+
+    # ---------------- СТРАНИЦА 2A: SCADA МНЕМОСХЕМА (#4: разделено на 2 вкладки) ----------------
+    def _page_scada_mnemo(self):
+        """Только мнемосхема оборудования — на всю страницу (больше места)."""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(8)
+        top = QHBoxLayout()
+        self.scada_title = self._page_title('🖥', 'SCADA — мнемосхема оборудования REBEL S6')
+        top.addWidget(self.scada_title)
+        top.addStretch()
+        self.scada_sync = QLabel('🟡 Источник: SIMULATION · R1C-4: NOT CONNECTED')
+        top.addWidget(self.scada_sync)
+        lay.addLayout(top)
+
+        # Аларм-стрип
+        self.alarm_strip = QHBoxLayout()
+        self.alarm_strip.setSpacing(8)
+        lay.addLayout(self.alarm_strip)
+
+        # === МНЕМОСХЕМА — на всю страницу (больше места) ===
+        scada_main_group = QGroupBox('Мнемосхема оборудования (R1C-4 → моторы → датчики → пневматика)')
+        smgl = QVBoxLayout(scada_main_group)
+        smgl.setContentsMargins(8, 14, 8, 8)
+        self.scada_schema = self.ScadaSchemaCanvas(self)
+        self.scada_schema.setMinimumHeight(500)
+        smgl.addWidget(self.scada_schema)
+        lay.addWidget(scada_main_group, 1)
+        return page
+
+    # ---------------- СТРАНИЦА 2B: SCADA ПРИВОДЫ И ПАРАМЕТРЫ (#4) ----------------
+    def _page_scada_drives(self):
+        """Параметры приводов, редукторов, энкодеров, пневматики — на отдельной вкладке."""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(8)
+        top = QHBoxLayout()
+        top.addWidget(self._page_title('⚙️', 'SCADA — параметры приводов и подсистем'))
+        top.addStretch()
+        top.addWidget(QLabel('Источник: SIMULATION / ESTIMATED · live R1C-4 telemetry: NOT CONNECTED'))
+        lay.addLayout(top)
+
+        # Вкладки параметров — на всю страницу
+        self.scada_tabs = QTabWidget()
+        self._build_scada_tab_servo()
+        self._build_scada_tab_mech()
+        self._build_scada_tab_encoder_power()
+        self._build_scada_tab_pneumatics()
+        lay.addWidget(self.scada_tabs, 1)
+        return page
+
+    # Обратная совместимость — если что-то вызывает _page_scada()
+    def _page_scada(self):
+        return self._page_scada_mnemo()
+
+    # --- SCADA: вкладка "Серводвигатели и приводы" ---
+    def _build_scada_tab_servo(self):
+        page = QWidget()
+        gl = QVBoxLayout(page)
+        gl.setContentsMargins(10, 10, 10, 10)
+        gl.setSpacing(8)
+        info = QLabel('Серводвигатели и приводы осей J1–J4 REBEL S6-0.75\n'
+                      'J1/J2 — плечо/предплечье (вращение в горизонтальной плоскости)\n'
+                      'J3 — вертикальный ход Z 200 мм, усилие 160 Н (призматическая ось)\n'
+                      'J4 — вращение инструмента (SPindle / Tool axis)')
+        info.setStyleSheet('background-color: %s; color: %s; border-radius: 6px; padding: 6px;' % (self.colors['card2'].name(), self.colors['dim'].name()))
+        gl.addWidget(info)
+
+        # Таблица приводов J1..J4 + J5..J6 placeholder для расширения
+        self.servo_table = QTableWidget(0, 7)
+        self.servo_table.setHorizontalHeaderLabels(
+            ['Ось', 'Назначение', 'Ток (А)', 'Момент (Н·м)', 'Скор. (°/с)', 'T обм. (°C)', 'T драйв. (°C)']
+        )
+        self.servo_table.verticalHeader().setVisible(False)
+        self.servo_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        # Растягиваем колонки равномерно по ширине таблицы — заголовки не обрезаются
+        hdr = self.servo_table.horizontalHeader()
+        try:
+            from PyQt5.QtWidgets import QHeaderView
+            hdr.setSectionResizeMode(QHeaderView.Stretch)
+        except Exception:
+            pass
+        gl.addWidget(self.servo_table, 2)
+
+        # Following Error (значения в мкм)
+        fe_grp = QGroupBox('Рассогласование (Following Error)')
+        fgl = QVBoxLayout(fe_grp)
+        self.fe_labels = {}
+        fgl_row = QHBoxLayout()
+        for n in ['J1', 'J2', 'J3', 'J4']:
+            lab = QLabel('0.000')
+            lab.setStyleSheet('font-weight: bold; font-family: Consolas;')
+            self.fe_labels[n] = lab
+            wrap = QGroupBox(n)
+            wl = QVBoxLayout(wrap)
+            wl.setContentsMargins(6, 14, 6, 6)
+            wl.addWidget(lab)
+            fgl_row.addWidget(wrap)
+        fgl_row.addStretch()
+        fgl.addLayout(fgl_row)
+        gl.addWidget(fe_grp)
+        page.setLayout(gl)
+        self.scada_tabs.addTab(page, '🔌 Серводвигатели')
+
+    # --- SCADA: вкладка "Редукторы и механика" ---
+    def _build_scada_tab_mech(self):
+        page = QWidget()
+        gl = QVBoxLayout(page)
+        gl.setContentsMargins(10, 10, 10, 10)
+        gl.setSpacing(8)
+        info = QLabel('Редукторы и механические узлы REBEL S6-0.75\n'
+                      'Передаточные отношения и типы редукторов: UNKNOWN — паспорт/телеметрия не подключены\n'
+                      'J3: кинематическая модель имеет вертикальный ход; фактическая передача: UNKNOWN\n'
+                      'Состояние узлов: NOT CONNECTED (нет диагностического канала R1C-4)')
+        info.setStyleSheet('background-color: %s; color: %s; border-radius: 6px; padding: 6px;' % (self.colors['card2'].name(), self.colors['dim'].name()))
+        gl.addWidget(info)
+
+        self.mech_table = QTableWidget(0, 5)
+        self.mech_table.setHorizontalHeaderLabels(
+            ['Ось', 'Механика', 'Наработка', 'Смазка', 'Вибрация']
+        )
+        self.mech_table.verticalHeader().setVisible(False)
+        self.mech_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        try:
+            from PyQt5.QtWidgets import QHeaderView
+            self.mech_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        except Exception:
+            pass
+        gl.addWidget(self.mech_table, 2)
+
+        # Цикл ТО
+        to_grp = QGroupBox('Техническое обслуживание')
+        tol = QGridLayout(to_grp)
+        self.mech_to_labels = {}
+        rows = [('J1 — плечо', 'UNKNOWN'), ('J2 — предплечье', 'UNKNOWN'),
+                ('J3 — вертикальная ось', 'UNKNOWN'), ('J4 — инструмент', 'UNKNOWN')]
+        for i, (k, v) in enumerate(rows):
+            tol.addWidget(QLabel(k), i, 0)
+            lab = QLabel(v); lab.setStyleSheet('font-weight: bold;')
+            tol.addWidget(lab, i, 1)
+            self.mech_to_labels[k] = lab
+        gl.addWidget(to_grp)
+        page.setLayout(gl)
+        self.scada_tabs.addTab(page, '⚙️ Редукторы')
+
+    # --- SCADA: вкладка "Энкодеры и питание" ---
+    def _build_scada_tab_encoder_power(self):
+        page = QWidget()
+        gl = QVBoxLayout(page)
+        gl.setContentsMargins(10, 10, 10, 10)
+        gl.setSpacing(8)
+        info = QLabel('Энкодеры, питание, тормоза и реле безопасности\n'
+                      'Тип, разрядность и батарейное резервирование энкодеров: UNKNOWN\n'
+                      'R1C-4: доступность Ethernet/опций требует проверки на конкретном контроллере\n'
+                      'Ниже не отображаются неподтверждённые live-значения')
+        info.setStyleSheet('background-color: %s; color: %s; border-radius: 6px; padding: 6px;' % (self.colors['card2'].name(), self.colors['dim'].name()))
+        gl.addWidget(info)
+
+        # Энкодеры
+        enc_grp = QGroupBox('Статус энкодеров')
+        egl = QGridLayout(enc_grp)
+        self.enc_labels = {}
+        for i, n in enumerate(['J1', 'J2', 'J3', 'J4']):
+            egl.addWidget(QLabel(f'Энкодер {n}'), i, 0)
+            lab = QLabel('UNKNOWN · NOT CONNECTED')
+            lab.setStyleSheet('font-weight: bold; color: %s;' % self.colors['dim'].name())
+            egl.addWidget(lab, i, 1)
+            self.enc_labels[n] = lab
+        gl.addWidget(enc_grp)
+
+        # Питание
+        pw_grp = QGroupBox('Питание шкафа и DC Bus')
+        pgl = QGridLayout(pw_grp)
+        self.pw_labels = {}
+        rows = [('Напряжение DC Bus', 'UNKNOWN', ''),
+                ('Питание шкафа 230V AC', 'UNKNOWN', ''),
+                ('Батарея энкодеров', 'UNKNOWN', ''),
+                ('Температура внутри R1C-4', 'UNKNOWN', ''),
+                ('Заряд батареи R1C-4 (CMOS)', 'UNKNOWN', '')]
+        for i, (k, v, u) in enumerate(rows):
+            pgl.addWidget(QLabel(k), i, 0)
+            lab = QLabel(v + (' ' + u if u else ''))
+            lab.setStyleSheet('font-weight: bold;')
+            pgl.addWidget(lab, i, 1)
+            self.pw_labels[k] = lab
+        gl.addWidget(pw_grp)
+
+        # Тормоза и реле безопасности
+        bk_grp = QGroupBox('Тормоза и реле безопасности')
+        bkl = QGridLayout(bk_grp)
+        self.bk_labels = {}
+        items = [('Brake J1', None), ('Brake J2', None),
+                 ('Brake J3 (vertical)', None), ('Safety Relay STO', None),
+                 ('Light Curtain (вход)', None), ('E-Stop chain', None)]
+        for i, (k, val) in enumerate(items):
+            bkl.addWidget(QLabel(k), i, 0)
+            lab = QLabel('UNKNOWN · NOT CONNECTED')
+            lab.setStyleSheet('font-weight: bold; color: %s;' % self.colors['dim'].name())
+            bkl.addWidget(lab, i, 1)
+            self.bk_labels[k] = lab
+        gl.addWidget(bk_grp)
+        page.setLayout(gl)
+        self.scada_tabs.addTab(page, '⚡ Энкодеры и питание')
+
+    # --- SCADA: вкладка "Пневматика" ---
+    def _build_scada_tab_pneumatics(self):
+        page = QWidget()
+        gl = QVBoxLayout(page)
+        gl.setContentsMargins(10, 10, 10, 10)
+        gl.setSpacing(8)
+        info = QLabel('Пневматическая система REBEL S6\n'
+                      'Наличие пневмолиний, разъёмов и датчиков зависит от комплектации\n'
+                      'Давления, расход и времена клапанов: UNKNOWN без I/O/датчиков контроллера\n'
+                      'Экран не является подтверждением физического состояния пневматики')
+        info.setStyleSheet('background-color: %s; color: %s; border-radius: 6px; padding: 6px;' % (self.colors['card2'].name(), self.colors['dim'].name()))
+        gl.addWidget(info)
+
+        pn_grp = QGroupBox('Датчики давления и вакуума')
+        pnl = QGridLayout(pn_grp)
+        self.pn_labels = {}
+        rows = [('Давление магистрали (AIR-1)', 'UNKNOWN'),
+                ('Давление на gripper (AIR-2)', 'UNKNOWN'),
+                ('Вакуум (Vacuum-1)', 'UNKNOWN'),
+                ('Вакуум (Vacuum-2)', 'UNKNOWN'),
+                ('Расход воздуха', 'UNKNOWN')]
+        for i, (k, v) in enumerate(rows):
+            pnl.addWidget(QLabel(k), i, 0)
+            lab = QLabel(v); lab.setStyleSheet('font-weight: bold;')
+            pnl.addWidget(lab, i, 1)
+            self.pn_labels[k] = lab
+        gl.addWidget(pn_grp)
+
+        # Клапаны
+        vl_grp = QGroupBox('Электроклапаны (24VDC, время срабатывания)')
+        vll = QGridLayout(vl_grp)
+        self.vl_labels = {}
+        rows = [('Y1 — Вакуум ON/OFF', 'UNKNOWN'),
+                ('Y2 — Gripper OPEN', 'UNKNOWN'),
+                ('Y3 — Gripper CLOSE', 'UNKNOWN'),
+                ('Y4 — Blow-off (сдув)', 'UNKNOWN')]
+        for i, (k, v) in enumerate(rows):
+            vll.addWidget(QLabel(k), i, 0)
+            lab = QLabel(v); lab.setStyleSheet('font-weight: bold;')
+            vll.addWidget(lab, i, 1)
+            self.vl_labels[k] = lab
+        gl.addWidget(vl_grp)
+        page.setLayout(gl)
+        self.scada_tabs.addTab(page, '🌬 Пневматика')
+
+    def _build_scada_side(self, robot):
+        """Заглушка обратной совместимости (старая боковая панель удалена в v3.3).
+        SCADA теперь использует QTabWidget — см. _build_scada_tab_*.
+        """
+        self.scada_bars = {}
+        self.scada_vals = {}
+        self.scada_grip = {}
+
+    def _build_alarm_strip(self, robot):
+        while self.alarm_strip.count():
+            item = self.alarm_strip.takeAt(0)
+            if item.widget(): item.widget().deleteLater()
+        if robot is None: return
+        warn = sum(1 for j in robot.joints if 70 <= j['load'] < 88 or j['temp'] > 40)
+        crit = sum(1 for j in robot.joints if j['load'] >= 88)
+        badges = [('CRIT', crit, self.colors['err']), ('WARN', warn, self.colors['warn']), ('INFO', 1, self.colors['accent']), ('OK', 1, self.colors['ok'])]
+        for name, n, col in badges:
+            b = QLabel(f'{name}: {n}')
+            b.setStyleSheet('background-color: %s; color: #14181F; border-radius: 8px; padding: 4px 14px; font-weight: bold; font-size: 11px;' % col.name())
+            b.setFixedHeight(24)
+            self.alarm_strip.addWidget(b)
+        self.alarm_strip.addStretch()
+
+
+    def _update_scada_tabs(self, r):
+        """Refresh SCADA views with an explicit source and trust label."""
+        mode = getattr(self, '_runtime_mode', OperatingMode.SIMULATION)
+        simulation = mode is OperatingMode.SIMULATION
+        source = 'SIMULATED' if simulation else ('LIVE FEEDBACK' if mode is OperatingMode.REAL_LIVE_SYNC else 'ROS 2 FEEDBACK')
+        if hasattr(self, 'scada_sync'):
+            if simulation:
+                text = '🟡 Источник: SIMULATION · значения модели/оценки · R1C-4: NOT CONNECTED'
+            elif mode is OperatingMode.REAL_LIVE_SYNC:
+                text = '🔒 Источник: LIVE SYNC LOCKED · feedback only · command transport: NOT CONNECTED'
+            else:
+                text = '🔵 Источник: READ ONLY · /joint_states · command path: LOCKED'
+            self.scada_sync.setText(text)
+        if hasattr(self, 'servo_table'):
+            axis_names = {
+                'J1': 'Плечо (θ1)', 'J2': 'Предплечье (θ2)',
+                'J3': 'Вертикальный ход Z', 'J4': 'Вращение инструмента',
+            }
+            self.servo_table.setRowCount(len(r.joints))
+            for i, j in enumerate(r.joints):
+                if simulation:
+                    vals = [j['name'], axis_names.get(j['name'], '—'),
+                            f"{r.r1c4_axes[i].get('curr', 0.0):.2f} (EST.)",
+                            'UNKNOWN (EST.)',
+                            f"{r.r1c4_axes[i].get('speed', 0.0):.1f} (EST.)",
+                            f"{j.get('temp', 0.0):.1f} (EST.)", 'UNKNOWN']
+                else:
+                    # Joint positions/speeds may be available from JointState;
+                    # effort, torque and temperatures are not inferred.
+                    vals = [j['name'], axis_names.get(j['name'], '—'),
+                            'UNKNOWN', 'UNKNOWN',
+                            f"{r.r1c4_axes[i].get('speed', 0.0):.1f} (FEEDBACK)",
+                            'UNKNOWN', 'UNKNOWN']
+                for k, v in enumerate(vals):
+                    it = QTableWidgetItem(v)
+                    it.setTextAlignment(Qt.AlignCenter)
+                    if k in (2, 3, 5, 6):
+                        it.setForeground(self.colors['dim'])
+                    self.servo_table.setItem(i, k, it)
+            for n in ('J1', 'J2', 'J3', 'J4'):
+                if n in self.fe_labels:
+                    self.fe_labels[n].setText('SIMULATED · n/a' if simulation else 'UNKNOWN · NO FEEDBACK CHANNEL')
+                    self.fe_labels[n].setStyleSheet('font-weight: bold; color: %s;' % self.colors['dim'].name())
+
+        if hasattr(self, 'mech_table'):
+            rows = [('J1', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN'),
+                    ('J2', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN'),
+                    ('J3', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN'),
+                    ('J4', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN')]
+            self.mech_table.setRowCount(len(rows))
+            for i, row in enumerate(rows):
+                for k, value in enumerate(row):
+                    it = QTableWidgetItem(value)
+                    it.setTextAlignment(Qt.AlignCenter)
+                    if k > 0:
+                        it.setForeground(self.colors['dim'])
+                    self.mech_table.setItem(i, k, it)
+
+        if hasattr(self, 'enc_labels'):
+            for lab in self.enc_labels.values():
+                lab.setText('SIMULATED · POSITION MODEL' if simulation else 'UNKNOWN · NOT CONNECTED')
+        if hasattr(self, 'pw_labels'):
+            for lab in self.pw_labels.values():
+                lab.setText('UNKNOWN · NOT CONNECTED')
+        if hasattr(self, 'bk_labels'):
+            for lab in self.bk_labels.values():
+                lab.setText('UNKNOWN · NOT CONNECTED')
+        if hasattr(self, 'pn_labels'):
+            for lab in self.pn_labels.values():
+                lab.setText('UNKNOWN · NOT CONNECTED')
+        if hasattr(self, 'vl_labels'):
+            for lab in self.vl_labels.values():
+                lab.setText('UNKNOWN · NOT CONNECTED')
+
 
 # 3D и STL (опционально)
 _3D_AVAILABLE = False
@@ -187,11 +697,11 @@ class Robot:
         self.logs = []
         
         # Метрики
-        self.cycles_done = 1247
-        self.cycle_time_avg = 4.2
+        self.cycles_done = 0
+        self.cycle_time_avg = 0.
         self.accuracy = 0.02
-        self.errors_shift = 3
-        self.uptime_h = 234.6
+        self.errors_shift = 0
+        self.uptime_h = 0.
         self.cycle_progress = 0.0
         
         # Сенсоры
@@ -201,13 +711,11 @@ class Robot:
         self.current_a = 3.4
 
         # --- Специфика контроллера R1C-4 ---
-        self.r1c4_mode = 'AUTO'  # AUTO, LOCAL, REMOTE, PROGRAM
-        self.r1c4_prog_status = 'RUNNING'  # RUNNING, PAUSED, STOPPED
+        self.r1c4_mode = 'MANUAL'
+        self.r1c4_prog_status = 'STOPPED'
         self.r1c4_estop = True  # $SLI[9] (True = OK, False = E-Stop активен)
-        self.r1c4_alarms = [
-            {'time': '12:35:45', 'code': 'E204', 'msg': 'Превышение допуска позиционирования J2'},
-            {'time': '12:40:22', 'code': 'W112', 'msg': 'Потеря детали в захвате (вакуум < 3 бар)'},
-        ]
+        self.r1c4_alarms = []
+        self.archive = []
         self.r1c4_io = {
             'GRIPPER_CLOSED': True, 'GRIPPER_OPEN': False,
             'LIMIT_X_PLUS': False, 'LIMIT_X_MINUS': False,
@@ -228,7 +736,7 @@ class Robot:
             'cycles_done': self.cycles_done, 'cycle_time_avg': self.cycle_time_avg,
             'accuracy': self.accuracy, 'errors_shift': self.errors_shift, 'uptime_h': self.uptime_h,
             'r1c4_mode': self.r1c4_mode, 'r1c4_prog_status': self.r1c4_prog_status,
-            'r1c4_estop': self.r1c4_estop, 'r1c4_alarms': self.r1c4_alarms, 'r1c4_io': self.r1c4_io
+            'r1c4_estop': self.r1c4_estop, 'archive': self.archive, 'r1c4_alarms': self.r1c4_alarms, 'r1c4_io': self.r1c4_io
         }
 
     @classmethod
@@ -246,9 +754,10 @@ class Robot:
         r.accuracy = data.get('accuracy', r.accuracy)
         r.errors_shift = data.get('errors_shift', r.errors_shift)
         r.uptime_h = data.get('uptime_h', r.uptime_h)
-        r.r1c4_mode = data.get('r1c4_mode', 'AUTO')
-        r.r1c4_prog_status = data.get('r1c4_prog_status', 'RUNNING')
+        r.r1c4_mode = 'MANUAL'
+        r.r1c4_prog_status = 'STOPPED'
         r.r1c4_estop = data.get('r1c4_estop', True)
+        r.archive = data.get('archive',[])
         r.r1c4_alarms = data.get('r1c4_alarms', [])
         r.r1c4_io = data.get('r1c4_io', r.r1c4_io)
         return r
@@ -392,7 +901,7 @@ class PhysicsEngine:
     # motor file.  Using motor-side torque directly here caused visible
     # saturation and pendulum-like motion in the digital twin.
     MOTOR_FORCES = [120.0, 100.0, 250.0, 40.0]
-    PHYSICS_SUBSTEPS = 10
+    PHYSICS_SUBSTEPS = 20
 
     def __init__(self):
         self.available = _PHYSICS_AVAILABLE
@@ -631,7 +1140,7 @@ class Robot3DView(gl.GLViewWidget if _3D_AVAILABLE else QWidget):
             # Увеличенная дистанция оставляет вокруг манипулятора свободное место.
             self._camera_center = QVector3D(0.35, 0.0, 0.35)
             self.opts['center'] = self._camera_center
-            self.setCameraPosition(distance=2.6, elevation=25, azimuth=45)
+            self.setCameraPosition(distance=1.75, elevation=24, azimuth=65)
         else:
             super().__init__(parent)
             self.setMinimumHeight(300)
@@ -1206,41 +1715,13 @@ class TrajCanvas(QWidget):
         return False
 
     def _parse_pdl2_trajectory(self, robot):
-        """Парсинг MOVE TO из PDL2 кода для отображения траектории (#13).
-        
-        Ищет строки вида: MOVE TO pos1 / MOVE LINEAR TO pos2
-        и переменные POSITION с координатами X/Y.
-        Возвращает список QPointF на холсте.
-        """
-        if not hasattr(self.app_ref, 'pdl2_edit'):
+        cx,cy,k = self._scale()
+        try:
+            plan = self.app_ref._compile(self.app_ref.pdl2_editor.toPlainText())
+            return [QPointF(cx+x*k,cy-y*k) for x,y,z in
+                    (self.app_ref._xyz(q) for q,v,lin in plan if q)]
+        except (ValueError,SyntaxError):
             return []
-        code = self.app_ref.pdl2_edit.toPlainText()
-        if not code.strip():
-            return []
-        cx, cy, k = self._scale()
-        pts = []
-        # Парсим переменные POSITION: ищем "pos_name : POSITION" и присваивания
-        import re
-        # Ищем MOVE TO <var> или MOVE LINEAR TO <var>
-        move_pattern = re.compile(r'MOVE\s+(?:LINEAR\s+)?TO\s+(\w+)', re.IGNORECASE)
-        moves = move_pattern.findall(code)
-        if not moves:
-            return []
-        # Ищем определения позиций: var_name := POSITION(x, y, ...)
-        # или просто X=.., Y=.. в блоке
-        pos_pattern = re.compile(r'(\w+)\s*:=\s*POSITION\s*\(\s*([-\d.]+)\s*,\s*([-\d.]+)', re.IGNORECASE)
-        positions = {}
-        for m in pos_pattern.finditer(code):
-            var_name = m.group(1).lower()
-            x, y = float(m.group(2)), float(m.group(3))
-            positions[var_name] = (x, y)
-        # Строим точки из MOVE TO
-        for var in moves:
-            key = var.lower()
-            if key in positions:
-                x, y = positions[key]
-                pts.append(QPointF(cx + x * k, cy - y * k))
-        return pts
 
     def _wp_points(self):
         """Вернуть список QPointF для всех waypoint-ов."""
@@ -2060,7 +2541,8 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle('Robot Digital Twin Manager v3.5-v2 MuJoCo (R1C-4)')
-        self.setGeometry(60, 40, 1600, 1000)
+        screen = self.screen().availableGeometry()
+        self.resize(min(1600,screen.width()-48),min(1000,screen.height()-80))
         self.dark_mode = True
         self.colors = DARK
         self.app_style = self.style()
@@ -2081,8 +2563,11 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         self._hold_active = False
         self._live_sync_transport = None
         # Физический движок MuJoCo v2 (трение, инерция, демпфирование, перебег)
-        self._physics_enabled = False
         self.physics = PhysicsEngine()
+        if not self.physics.connected:
+            raise RuntimeError('Для запуска необходимы MuJoCo и STL в public/models/rebel_s6/meshes')
+        self._physics_enabled = True
+        self._plan = []
         # SCADA mixin is kept in a separate module; pass the host-owned canvas
         # class explicitly to avoid a circular import back into this file.
         self.ScadaSchemaCanvas = ScadaSchemaCanvas
@@ -2101,7 +2586,9 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         self.apply_theme()
         # Только один робот — COMAU Rebel-S6 (выбор избыточен)
         self.add_robot('COMAU Rebel-S6', 'SCARA')
-        
+        self._on_mode_changed(0)
+        self._pdl2_emulate_run()
+        self._util_search()
         self.sim_timer = QTimer(self)
         self.sim_timer.timeout.connect(self.sim_tick)
         # 20 мс таймер → 50 FPS (раньше 30 мс = 33 FPS).
@@ -2149,8 +2636,16 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
             ('📋 Журнал событий', self.page_logs),
         ]
 
-        for label, page in self._all_pages:
-            self.nav_bar.addTab(page, label)  # добавляем САМУ страницу, а не пустой QWidget!
+        for i,(label,page) in enumerate(self._all_pages):
+            if page is not self.page_overview:
+                wrap = QScrollArea()
+                wrap.setWidgetResizable(True)
+                wrap.setFrameShape(QScrollArea.NoFrame)
+                wrap.setWidget(page)
+                page = wrap
+                self._all_pages[i] = label,page
+            self.nav_bar.addTab(page,label)
+        self.page_scada_mnemo = self._all_pages[5][1]
 
         detach_btn = QPushButton('🔓 Открепить')
         detach_btn.setToolTip('Открыть текущую вкладку в отдельном окне')
@@ -2235,6 +2730,60 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         return lbl
 
     # ---------------- СТРАНИЦА: ОБЗОР 3D ----------------
+    def _page_scada_drives(self):
+        page = super()._page_scada_drives()
+        top = page.layout().itemAt(0).layout()
+        top.itemAt(0).widget().setText('Диагностика и ТО')
+        self.diag_source = top.itemAt(2).widget()
+        summary = QWidget()
+        lay = QVBoxLayout(summary)
+        self.diag_state = QLabel()
+        self.diag_state.setWordWrap(True)
+        lay.addWidget(self.diag_state)
+        self.diag_table = QTableWidget(4,6)
+        self.diag_table.setHorizontalHeaderLabels(['Ось','Задание','Факт','Ошибка','Ток, А','t, °C'])
+        self.diag_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.diag_table.verticalHeader().hide()
+        self.diag_table.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.diag_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        lay.addWidget(self.diag_table,2)
+        box = QGroupBox('План обслуживания · отметки за текущий сеанс')
+        grid = QGridLayout(box)
+        for i,title in enumerate(('J1 / J2 · люфт и шум редукторов','J3 · ход и смазка винта',
+                                  'J4 · крепление инструмента','Шкаф · вентиляция и фильтры',
+                                  'Пневматика · утечки и вакуум','Кабели · изоляция и разъёмы')):
+            check = QCheckBox(title)
+            check.toggled.connect(lambda done,t=title:self._record_check(t,done))
+            grid.addWidget(check,i//2,i%2)
+        lay.addWidget(box)
+        lay.addWidget(QLabel('Остаточный ресурс не рассчитан. Нужны данные измерений и эталонный цикл.'))
+        self.scada_tabs.insertTab(0,summary,'Сводка и ТО')
+        self.scada_tabs.setCurrentIndex(0)
+        return page
+
+    def _record_check(self,title,done):
+        r = self.get_current_robot()
+        state = 'выполнено' if done else 'отметка снята'
+        r.logs.append(f'[{datetime.now():%H:%M:%S}] INFO: ТО · {title} · {state}')
+        self._render_logs()
+
+    def _refresh_summary(self,r,sim):
+        self.diag_source.setText('MuJoCo · расчётные значения' if sim else 'ROS 2 · только обратная связь')
+        self.diag_state.setText(f'{r.status}   ·   Активных ошибок: {len(r.r1c4_alarms)}   ·   Циклов: {r.cycles_done}')
+        for i,j in enumerate(r.joints):
+            unit = ' мм' if i==2 else '°'
+            pos = j['angle']
+            cmd = j.get('target',pos)
+            err = f'{cmd-pos:+.2f}'+unit if sim else '—'
+            values = [j['name'],f'{cmd:.2f}'+unit if sim else '—',f'{pos:.2f}'+unit,
+                      err, f"{r.r1c4_axes[i]['curr']:.2f}" if sim else '—',
+                      f"{j['temp']:.1f}" if sim else '—']
+            self.fe_labels[j['name']].setText(err)
+            for k,val in enumerate(values):
+                item = QTableWidgetItem(val)
+                item.setTextAlignment(Qt.AlignCenter)
+                self.diag_table.setItem(i,k,item)
+
     def _page_overview(self):
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -2249,13 +2798,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         self.ov_status = QLabel('● Автоматический цикл')
         top.addWidget(self.ov_status)
         top.addStretch()
-        # Скорость симуляции (компактно)
-        top.addWidget(QLabel('Скорость:'))
-        self.speed_combo = QComboBox()
-        self.speed_combo.addItems(['25 %', '50 %', '75 %', '100 %'])
-        self.speed_combo.setCurrentIndex(2)
-        self.speed_combo.setFixedWidth(80)
-        top.addWidget(self.speed_combo)
+
         lay.addLayout(top)
         
         # 3D-ВИДЖЕТ РОБОТА — без слайдеров (они на пульте R1C-4)
@@ -2264,19 +2807,31 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         vgl.setContentsMargins(8, 14, 8, 8)
         vgl.setSpacing(8)
         self.view_3d = Robot3DView()
-        self.view_3d.setMinimumHeight(600)
+        self.view_3d.setMinimumHeight(220)
         vgl.addWidget(self.view_3d, 5)
-        lay.addWidget(view3d_group, 5)
+        self.overview_box = QBoxLayout(QBoxLayout.TopToBottom)
+        lay.addLayout(self.overview_box,1)
+        self.overview_box.addWidget(view3d_group,1)
         
         # Таблица суставов (внизу)
         self.joint_table = QTableWidget(0, 6)
-        self.joint_table.setHorizontalHeaderLabels(['Сустав', 'Угол, °', 'Min', 'Max', 't, °C', 'Нагрузка, %'])
+        self.joint_table.setHorizontalHeaderLabels(['Сустав', '° / мм', 'Min', 'Max', 't, °C', 'Нагрузка, %'])
         self.joint_table.verticalHeader().setVisible(False)
         self.joint_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.joint_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.joint_table.setFixedHeight(120)
-        lay.addWidget(self.joint_table)
+        self.joint_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.joint_table.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.overview_box.addWidget(self.joint_table,1)
+        page.installEventFilter(self)
         return page
+
+    def eventFilter(self,obj,event):
+        if event.type()==QEvent.Resize and obj is getattr(self,'page_overview',None):
+            wide = obj.width() >= 1120 and obj.width() > self.screen().availableGeometry().width()*.57
+            self.overview_box.setDirection(QBoxLayout.LeftToRight if wide else QBoxLayout.TopToBottom)
+            self.joint_table.setMinimumHeight(180)
+            self.joint_table.setMaximumHeight(16777215 if wide else 205)
+        return super().eventFilter(obj,event)
 
     def _update_status_panels(self, r):
         """Обновить панели статуса без движения робота (для E-Stop режима)."""
@@ -2332,7 +2887,13 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
             self.energy_axis_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         except Exception:
             pass
-        ml.addWidget(self.energy_axis_table, 1)
+        self.energy_axis_table.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.energy_axis_table.setMinimumHeight(175)
+        ml.addWidget(self.energy_axis_table,2)
+        self.power_plot = QWidget()
+        self.power_plot.setMinimumHeight(150)
+        self.power_plot.paintEvent = self._plot_power
+        ml.addWidget(self.power_plot,3)
         mon_bottom = QHBoxLayout()
         mon_bottom.addWidget(QLabel('Метод: P = U·I, E = ΣP·Δt; вспомогательное потребление контроллера включено.'))
         mon_bottom.addStretch()
@@ -2360,14 +2921,8 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         controls.addWidget(self.energy_payload_edit, 1, 3)
         fl.addLayout(controls)
         self.energy_code_edit = QTextEdit()
-        self.energy_code_edit.setPlaceholderText('Вставьте PDL2-код с MOVEPTP/MOVELIN или MOVE LINEAR X=..., Y=..., Z=..., V=...')
         self.energy_code_edit.setMaximumHeight(150)
-        self.energy_code_edit.setPlainText(
-            'MOVEPTP J1=0, J2=0, J3=150, J4=0, V=50;\n'
-            'MOVELIN X=500, Y=0, Z=120, V=75;\n'
-            'MOVELIN X=400, Y=200, Z=80, V=60;\n'
-            'MOVEPTP J1=0, J2=0, J3=150, J4=0, V=50;'
-        )
+        self.energy_code_edit.setPlainText(self._pdl2_template())
         fl.addWidget(self.energy_code_edit)
         calc_row = QHBoxLayout()
         calc_row.addWidget(QLabel('Прогноз считается до запуска цикла по кинематической и упрощённой динамической модели.'))
@@ -2453,71 +3008,39 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
                 item.setTextAlignment(Qt.AlignCenter)
                 self.energy_axis_table.setItem(i, col, item)
 
-    @staticmethod
-    def _energy_parse_code(code):
-        """Извлечь из PDL2 MOVEPTP/MOVELIN последовательность позиций."""
-        import re
-        points = []
-        for line in code.splitlines():
-            text = line.split('!')[0].strip()
-            if not text:
-                continue
-            joint_match = re.search(r'MOVEPTP\s+(.+?)(?:;|$)', text, re.IGNORECASE)
-            if joint_match:
-                values = dict((k.upper(), float(v.replace(',', '.'))) for k, v in
-                              re.findall(r'(J[1-4])\s*=\s*([-+]?\d+(?:[.,]\d+)?)', joint_match.group(1), re.IGNORECASE))
-                if len(values) >= 3:
-                    points.append((values.get('J1', 0.0), values.get('J2', 0.0),
-                                   values.get('J3', 0.0), values.get('J4', 0.0),
-                                   float(re.search(r'V\s*=\s*([-+]?\d+(?:[.,]\d+)?)', joint_match.group(1), re.IGNORECASE).group(1).replace(',', '.'))
-                                         if re.search(r'V\s*=\s*([-+]?\d+(?:[.,]\d+)?)', joint_match.group(1), re.IGNORECASE) else 50.0))
-                continue
-            cart_match = re.search(r'MOVE(?:LIN|\s+LINEAR)\s+(.+?)(?:;|$)', text, re.IGNORECASE)
-            if cart_match:
-                args = cart_match.group(1)
-                nums = {}
-                for key in ('X', 'Y', 'Z', 'V'):
-                    found = re.search(rf'\b{key}\s*=\s*([-+]?\d+(?:[.,]\d+)?)', args, re.IGNORECASE)
-                    if found:
-                        nums[key] = float(found.group(1).replace(',', '.'))
-                if 'X' in nums and 'Y' in nums:
-                    points.append(('cart', nums.get('X', 0.0), nums.get('Y', 0.0),
-                                   nums.get('Z', 0.0), nums.get('V', 50.0)))
-        return points
+        self.power_plot.update()
+
+    def _plot_power(self,event):
+        p = QPainter(self.power_plot)
+        p.setRenderHint(QPainter.Antialiasing)
+        data = [v for _,v in self.energy_history]
+        peak = max([1]+data)
+        h,w = self.power_plot.height()-45,self.power_plot.width()-24
+        p.setPen(self.colors['text'])
+        p.drawText(12,18,f'Мощность за последние 30 с   ·   максимум {peak:.1f} Вт')
+        p.setPen(self.colors['border'])
+        for i in range(5):
+            p.drawLine(12,30+h*i//4,w+12,30+h*i//4)
+        p.setPen(QPen(self.colors['accent'],2))
+        p.drawPolyline(QPolygonF([QPointF(12+w*(1500-len(data)+i)/1499,30+h*(1-v/peak))
+                                   for i,v in enumerate(data)]))
+        p.end()
 
     def _energy_build_cycle(self):
         r = self.get_current_robot()
-        if r is None:
-            return [], 'Нет активного робота'
         source = self.energy_source_combo.currentIndex()
-        if source == 0:
-            raw = [(wp['x'], wp['y'], wp['z'], wp.get('v', 50.0)) for wp in r.waypoints]
-            points = []
-            for x, y, z, v in raw:
-                ik = self._scara_ik(x, y, z)
-                if ik:
-                    points.append((*ik, float(v)))
-            return points, f'Текущие точки: {len(points)}; переход текущая позиция → W1 включён'
-        if source == 1:
-            code = self.pdl2_editor.toPlainText() if hasattr(self, 'pdl2_editor') else ''
-        else:
-            code = self.energy_code_edit.toPlainText()
-        parsed = self._energy_parse_code(code)
-        points = []
-        for item in parsed:
-            if item[0] == 'cart':
-                ik = self._scara_ik(item[1], item[2], item[3])
-                if ik:
-                    points.append((*ik, item[4]))
-            else:
-                points.append(item)
-        return points, f'PDL2: {len(points)} команд движения; переход текущая позиция → W1 включён'
+        try:
+            plan = self._points(r) if not source else self._compile(
+                (self.pdl2_editor if source==1 else self.energy_code_edit).toPlainText())
+            return [(*q,v) for q,v,lin in plan if q], 'Движения без задержек DELAY'
+        except (SyntaxError,ValueError) as exc:
+            return [],str(exc)
 
     def _calculate_energy_forecast(self):
         r = self.get_current_robot()
         points, source_text = self._energy_build_cycle()
         if r is None or not points:
-            self.energy_forecast_status.setText('Не удалось найти траекторию: нужны точки или MOVEPTP/MOVELIN в PDL2-коде.')
+            self.energy_forecast_status.setText(source_text)
             return
         try:
             payload = max(0.0, float(self.energy_payload_edit.text().replace(',', '.')))
@@ -2535,7 +3058,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         targets = [start] + [tuple(float(v) for v in p[:4]) for p in points]
         samples = [([*start], 0.0)]
         total_time = 0.0
-        for a, b, p in zip(targets[:-1], targets[1:], [points[0]] + points[:-1]):
+        for a, b, p in zip(targets[:-1], targets[1:], points):
             durations = []
             for i in range(4):
                 delta = abs(b[i] - a[i])
@@ -2827,7 +3350,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         top.addStretch()
         lay.addLayout(top)
 
-        # QTabWidget: 1) По точкам, 2) Код PDL2, 3) Утилиты winR1C-4
+        # QTabWidget: 1) По точкам, 2) Код PDL2, 3) Утилиты WinRC4
         self.traj_tabs = QTabWidget()
 
         # --- Вкладка 1: По точкам (с постоянной скоростью) ---
@@ -2836,11 +3359,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         tpl.setContentsMargins(8, 8, 8, 8)
         tpl.setSpacing(8)
         toprow = QHBoxLayout()
-        toprow.addWidget(QLabel('Скорость прохода:'))
-        self.traj_speed_combo = QComboBox()
-        self.traj_speed_combo.addItems(['25 %', '50 %', '75 %', '100 %'])
-        self.traj_speed_combo.setCurrentIndex(2)
-        toprow.addWidget(self.traj_speed_combo)
+        toprow.addWidget(QLabel('Скорость прохода регулируется GenOVR на пульте'))
         toprow.addStretch()
         for text, slot in (('➕ Точка', self.add_waypoint), ('🗑 Удалить', self.del_waypoint),
                            ('📥 Импорт', self.import_trajectory), ('📤 Экспорт', self.export_trajectory)):
@@ -2892,7 +3411,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         cdl_top = QHBoxLayout()
         cdl_top.addWidget(QLabel('Программа PDL2 (Programming and Diagnosis Language):'))
         cdl_top.addStretch()
-        b_run = QPushButton('▶ Эмуляция запуска'); b_run.clicked.connect(self._pdl2_emulate_run)
+        b_run = QPushButton('▶ Проверить PDL'); b_run.clicked.connect(self._pdl2_emulate_run)
         cdl_top.addWidget(b_run)
         b_save = QPushButton('💾 Сохранить .pdl'); b_save.clicked.connect(self._pdl2_save)
         cdl_top.addWidget(b_save)
@@ -2910,9 +3429,10 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         self.pdl2_console.setMaximumHeight(120)
         self.pdl2_console.setPlaceholderText('Консоль winR1C-4 — вывод эмуляции запуска программы...')
         cdl.addWidget(self.pdl2_console)
-        self.traj_tabs.addTab(tab_code, '💻 Код PDL2')
+        self.pdl2_editor.textChanged.connect(self._pdl2_emulate_run)
+        self.traj_tabs.addTab(tab_code, '💻 Код PDL')
 
-        # --- Вкладка 3: Утилиты winR1C-4 (#8: поиск по утилитам) ---
+        # --- Вкладка 3: Утилиты WinRC4 (#8: поиск по утилитам) ---
         tab_util = QWidget()
         utl = QVBoxLayout(tab_util)
         utl.setContentsMargins(8, 8, 8, 8)
@@ -2976,7 +3496,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         self.util_view.setFont(QFont('Consolas', 10))
         self.util_view.setPlaceholderText('Содержимое выбранного файла утилиты появится здесь...')
         utl.addWidget(self.util_view, 2)
-        self.traj_tabs.addTab(tab_util, '🛠 Утилиты winR1C-4')
+        self.traj_tabs.addTab(tab_util, '🛠 Утилиты WinRC4')
 
         lay.addWidget(self.traj_tabs, 1)
         return page
@@ -3488,29 +4008,16 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
             pass
 
     def _util_search(self):
-        """Поиск по базе утилит winR1C-4 (#8)."""
-        query = self.util_search_edit.text().strip().lower()
+        query = self.util_search_edit.text().strip().casefold()
         self.util_list.clear()
-        if not query:
-            # Показать все утилиты
-            for name in sorted(self.PDL2_UTILITIES.keys()):
+        for name,entry in sorted(self.PDL2_UTILITIES.items()):
+            if query in (name+' '+str(entry)).casefold():
                 self.util_list.addItem(name)
-        else:
-            for name in sorted(self.PDL2_UTILITIES.keys()):
-                # Поиск по имени и по описанию/команде/параметрам
-                entry = self.PDL2_UTILITIES[name]
-                if isinstance(entry, dict):
-                    haystack = (name + ' ' + entry.get('desc', '') + ' ' + entry.get('command', '')
-                                + ' '.join(p[0] for p in entry.get('params', []))
-                                + ' '.join(r[0] for r in entry.get('results', []))).lower()
-                else:
-                    haystack = (name + ' ' + str(entry)).lower()
-                if query in haystack:
-                    self.util_list.addItem(name)
-        # Выбрать первый элемент
-        if self.util_list.count() > 0:
+        if self.util_list.count():
             self.util_list.setCurrentRow(0)
-            self._util_selected()
+        else:
+            self.util_desc.setText('Совпадений нет')
+            self._util_params_table.setRowCount(0)
 
     def _util_selected(self):
         """Обработчик выбора утилиты из списка. Показывает описание + таблицу параметров."""
@@ -3531,8 +4038,20 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         # Новый формат: dict с desc / command / params / results
         desc = entry.get('desc', '')
         command = entry.get('command', '')
-        text = f'📋 {name}\n\n{desc}\n\nКоманда: {command}'
-        self.util_desc.setText(text)
+        example = 'robot := ARM_JNTP'
+        if 'I/O' in name or 'Fieldbus' in name:
+            example = '$DOUT[17] := FALSE'
+        elif 'Tool' in name or 'Home' in name or 'Conveyor' in name:
+            example = 'p1 := ARM_POS(1)'
+        elif 'Cycle' in name:
+            example = 'time_slice := $TIMER[1]'
+        elif any(k in name for k in ('Backup','Restore','Reload')):
+            example = 'exist_bool := FL_STATE(file_name_str, size_int, time_int)'
+        elif any(k in name for k in ('Status','Restart','Shutdown','Login')):
+            example = 'cur_time := CLOCK'
+        elif 'Speed' in name or 'Joint' in name:
+            example = 'MOVE TO { , , gamma, delta}'
+        self.util_desc.setText(f'📋 {name}  ·  {desc}\n{command}\nPDL-2 · фрагмент из справочника Comau (не вызов утилиты):  {example}')
         # Заполнить таблицу параметров: $-переменные | тип | описание | категория
         params = entry.get('params', [])
         results = entry.get('results', [])
@@ -3583,81 +4102,261 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
             self._util_params_table.setItem(row, 2, it_desc)
             row += 1
 
+    def _checked(self, q, line):
+        if len(q) != 4:
+            raise ValueError(f'SIM-104 · {line}: требуется 4 оси, задано {len(q)}')
+        for v, j in zip(q, JOINT_DEFAULTS['SCARA']):
+            if not j['min'] <= v <= j['max']:
+                raise ValueError(f"SIM-101 · {line}: {j['name']} = {v:g}, допустимо {j['min']}…{j['max']}")
+        return tuple(q)
+
+    def _cart(self, xyz, line):
+        ik = self._scara_ik(*xyz)
+        if not ik:
+            raise ValueError(f'SIM-102 · {line}: точка вне рабочей зоны')
+        return self._checked((*ik, 0.), line)
+
+    @staticmethod
+    def _xyz(q):
+        a,b = map(math.radians, q[:2])
+        return (L1*math.cos(a)+L2*math.cos(a+b), L1*math.sin(a)+L2*math.sin(a+b), q[2])
+
+    def _compile(self, code):
+        # Restricted interpreter. No eval, external calls or physical I/O.
+        lines = [(i, s.split('--')[0].strip().upper()) for i,s in enumerate(code.splitlines(),1)]
+        lines = [(i,s) for i,s in lines if s]
+        if not lines:
+            raise SyntaxError('Нет программы')
+        ident = r'[A-Z][A-Z0-9_]*'
+        header = re.fullmatch(r'PROGRAM\s+('+ident+')', lines[0][1])
+        if not header:
+            raise SyntaxError(f'{lines[0][0]}: ожидается PROGRAM имя')
+        if not re.fullmatch(r'END\s+'+header[1], lines[-1][1]):
+            raise SyntaxError('Ожидается END '+header[1])
+        variables, plan = {}, []
+        phase, v = 'header', 100.
+        for n,s in lines[1:-1]:
+            line = f'строка {n}'
+            def number(token):
+                token = token.strip()
+                if token in variables:
+                    if variables[token][1] is None:
+                        raise ValueError(f'SIM-105 · {line}: {token} не задана')
+                    return variables[token][1]
+                if not re.fullmatch(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)',token):
+                    raise SyntaxError(f'{line}: ожидается число или объявленная переменная — {token}')
+                value = float(token)
+                if not math.isfinite(value):
+                    raise ValueError(f'SIM-106 · {line}: переполнение')
+                return value
+            if phase == 'header' and s == 'VAR':
+                phase = 'var'
+            elif phase != 'body' and s == 'BEGIN':
+                phase = 'body'
+            elif phase == 'var' and (m := re.fullmatch('('+ident+r')\s*:\s*(INTEGER|REAL)',s)):
+                if m[1] in variables:
+                    raise SyntaxError(f'{line}: повторное объявление')
+                variables[m[1]] = (m[2],None)
+            elif phase != 'body':
+                raise SyntaxError(f'{line}: ожидается BEGIN или описание переменной')
+            elif m := re.fullmatch(r'(\$PROG_SPD_OVR|'+ident+r')\s*:=\s*(.+)',s):
+                val = number(m[2])
+                if m[1] == '$PROG_SPD_OVR':
+                    if not 1 <= val <= 100 or not val.is_integer():
+                        raise ValueError(f'SIM-103 · {line}: скорость вне 1…100 %')
+                    v = val
+                elif m[1] in variables:
+                    kind = variables[m[1]][0]
+                    if kind == 'INTEGER' and not val.is_integer():
+                        raise SyntaxError(f'{line}: требуется целое число')
+                    variables[m[1]] = (kind,val)
+                else:
+                    raise SyntaxError(f'{line}: неизвестная переменная {m[1]}')
+            elif m := re.fullmatch(r'MOVE\s+TO\s*\{([^{}]+)\}',s):
+                plan.append((self._checked([number(t) for t in m[1].split(',')],line),v,False))
+            elif m := re.fullmatch(r"MOVE\s+(LINEAR\s+)?TO\s+POS\s*\(([^()]+)\)",s):
+                parts = [t.strip() for t in m[2].split(',')]
+                if len(parts)!=7 or parts[-1] != "''":
+                    raise SyntaxError(f"{line}: поддерживается POS(x,y,z,0,0,0,'')")
+                vals = list(map(number,parts[:6]))
+                if any(vals[3:]):
+                    raise ValueError(f'SIM-107 · {line}: ориентация POS не поддерживается, используйте список осей')
+                plan.append((self._cart(vals[:3],line),v,bool(m[1])))
+            elif m := re.fullmatch(r'DELAY\s+(.+)',s):
+                ms = number(m[1])
+                if not ms.is_integer() or not 0 <= ms <= 2147483647:
+                    raise ValueError(f'SIM-108 · {line}: неверная задержка в мс')
+                plan.append((None,ms/1000,False))
+            else:
+                raise SyntaxError(f'{line}: ошибка или неподдерживаемая инструкция — {s}')
+        if phase != 'body' or not any(p[0] for p in plan):
+            raise SyntaxError('Требуются BEGIN и хотя бы одна команда MOVE')
+        return plan
+
     def _pdl2_template(self):
-        """Шаблон программы PDL2 для REBEL S6-0.75."""
-        return """PROGRAM PickAndPlace_v1
-  ! Программа захвата-переноса-отпуска для REBEL S6-0.75
-  ! Контроллер R1C-4, PDL2 (Programming and Diagnosis Language)
-
-  VAR
-    nCycleCount : INT := 0;
-    bGripperOk  : BOOL;
-  END_VAR
-
-  ! Инициализация
-  $SLI[9] := TRUE;              ! E-Stop сброшен
-  $DO[1]  := FALSE;             ! Вакуум OFF
-  $DO[2]  := FALSE;             ! Gripper OPEN
-
-  ! Home-позиция
-  MOVEPTP J1=0, J2=0, J3=200, J4=0, V=50;
-
-  LOOP
-    nCycleCount := nCycleCount + 1;
-
-    ! 1. Подойти к детали (LIN, постоянная скорость)
-    MOVELIN X=200, Y=0, Z=120, V=75, BLEND=5;
-    MOVELIN X=250, Y=80, Z=60, V=75, BLEND=5;
-
-    ! 2. Захват (вакуум)
-    $DO[1] := TRUE;             ! Вакуум ON
-    DELAY 200;                  ! мс
-    bGripperOk := $DI[1];       ! Проверка датчика вакуума
-
-    IF NOT bGripperOk THEN
-      $SLI[9] := FALSE;         ! Аварийный стоп
-      ALARM E112, 'Потеря детали в захвате';
-      EXIT;
-    END_IF;
-
-    ! 3. Перенос
-    MOVELIN X=180, Y=150, Z=60, V=75, BLEND=5;
-    MOVELIN X=100, Y=60, Z=140, V=40, BLEND=0;
-
-    ! 4. Отпуск
-    $DO[1] := FALSE;            ! Вакуум OFF
-    DELAY 100;
-
-    ! 5. Возврат
-    MOVEPTP X=200, Y=0, Z=120, V=60;
-  END_LOOP;
-END_PROGRAM"""
+        return """PROGRAM Demo
+VAR
+  height : REAL
+BEGIN
+  height := 80
+  $PROG_SPD_OVR := 50
+  MOVE TO {10, 35, height, 0}
+  DELAY 300
+  MOVE TO {-20, 70, 40, 15}
+  MOVE TO {0, 0, 0, 0}
+END Demo"""
 
     def _pdl2_emulate_run(self):
-        """Эмуляция запуска PDL2-программы (вывод в консоль)."""
-        code = self.pdl2_editor.toPlainText()
-        lines = code.split('\n')
-        out = [f'[{datetime.now().strftime("%H:%M:%S")}] winR1C-4: компиляция программы...']
-        n_prog = sum(1 for l in lines if l.strip().upper().startswith('PROGRAM '))
-        n_move = sum(1 for l in lines if 'MOVE' in l.upper())
-        n_io = sum(1 for l in lines if '$DO' in l or '$DI' in l)
-        out.append(f'  • PROGRAM блоков: {n_prog}')
-        out.append(f'  • MOVE-инструкций: {n_move}')
-        out.append(f'  • I/O инструкций: {n_io}')
-        out.append(f'[{datetime.now().strftime("%H:%M:%S")}] Загрузка в R1C-4: OK')
-        out.append(f'[{datetime.now().strftime("%H:%M:%S")}] Эмуляция выполнения:')
-        out.append(f'  $SLI[9] := TRUE  (E-Stop сброшен)')
-        out.append(f'  Home: J1=0, J2=0, J3=200, J4=0  → V=50%')
-        for i, l in enumerate(lines, 1):
-            s = l.strip()
-            if s.upper().startswith('MOVELIN') or s.upper().startswith('MOVEPTP'):
-                out.append(f'  [{i:03d}] EXEC: {s[:60]}{"..." if len(s)>60 else ""}')
-        out.append(f'[{datetime.now().strftime("%H:%M:%S")}] Программа завершена успешно.')
-        self.pdl2_console.setPlainText('\n'.join(out))
+        try:
+            plan = self._compile(self.pdl2_editor.toPlainText())
+            msg = f'Проверено команд: {len(plan)}. Для запуска выберите «Траектория из файла» и START.'
+        except SyntaxError as exc:
+            msg = 'Синтаксис PDL-2 · '+str(exc)
+        except ValueError as exc:
+            msg = str(exc)
+        if self.mode_combo.currentIndex()==2 and self._plan:
+            self._on_mode_changed(2)
+        self.pdl2_console.setPlainText(msg)
+        self.traj_canvas.update()
+
+    def _alarm(self,msg):
         r = self.get_current_robot()
-        if r:
-            r.logs.append(f'[{datetime.now().strftime("%H:%M:%S")}] INFO: PDL2 программа запущена ({n_move} MOVE)')
-            r.logs = r.logs[-500:]
+        code,_,detail = msg.partition(' · ')
+        if not any(a['code']==code and a['msg']==detail for a in r.r1c4_alarms):
+            r.r1c4_alarms.append(dict(time=datetime.now().strftime('%H:%M:%S'),code=code,msg=detail))
+            r.errors_shift += 1
+            r.logs.append(f'[{datetime.now():%H:%M:%S}] ERROR: '+msg)
+            self._fill_error_tree(r)
+        self.statusBar().showMessage(msg)
+
+    def _freeze(self,r):
+        self._hold_active = True
+        for j in r.joints:
+            j['target'] = j['angle']
+        self.physics.reset([j['angle']/1000 if j['kind']=='lin' else math.radians(j['angle']) for j in r.joints])
+
+    def _on_mode_changed(self, idx):
+        r = self.get_current_robot()
+        if not r or self._runtime_mode is not OperatingMode.SIMULATION:
+            return
+        self._freeze(r)
+        self._plan = []
+        self._manual_mode = idx==0
+        self._traj_mode = idx!=0
+        self._hold_active = not (self._manual_mode and r.r1c4_estop and self.drive.isChecked())
+        r.r1c4_mode = ('MANUAL','POINTS','PDL')[idx]
+        r.r1c4_prog_status = 'STOPPED'
+        self.mode_badge.setText(r.r1c4_mode)
+        self._apply_runtime_interlock()
+
+    def _drive_change(self,on):
+        self.drive.setText('● DRIVE ON' if on else '○ DRIVE OFF')
+        self._on_mode_changed(self.mode_combo.currentIndex())
+
+    def _source(self,r):
+        return self.pdl2_editor.toPlainText() if self.mode_combo.currentIndex()==2 else repr(r.waypoints)
+
+    def _points(self,r):
+        plan = []
+        for i,p in enumerate(r.waypoints,1):
+            if p['type'] not in ('LIN','PTP'):
+                raise ValueError(f'SIM-109 · W{i}: поддерживаются LIN и PTP')
+            if not 1 <= p['v'] <= 100:
+                raise ValueError(f'SIM-103 · W{i}: скорость вне 1…100 %')
+            plan.append((self._cart((p['x'],p['y'],p['z']),f'W{i}'),p['v'],p['type']=='LIN'))
+        if not plan:
+            raise ValueError('SIM-100 · Добавьте точки')
+        return plan
+
+    def _pendant_start(self):
+        if self._runtime_mode is not OperatingMode.SIMULATION:
+            return
+        r = self.get_current_robot()
+        if not r or not r.r1c4_estop or not self.drive.isChecked() or not self.physics.connected:
+            self.statusBar().showMessage('Для START нужны MuJoCo, сброс E-STOP и DRIVE ON')
+            return
+        if not self._hold_active:
+            return
+        if self._traj_mode:
+            source = self._source(r)
+            if not self._plan or source != self._loaded:
+                try:
+                    plan = self._compile(source) if self.mode_combo.currentIndex()==2 else self._points(r)
+                except SyntaxError as exc:
+                    self._alarm('PDL-001 · '+str(exc))
+                    return
+                except ValueError as exc:
+                    self._alarm(str(exc))
+                    return
+                self._loaded,self._plan,self._step,self._fraction = source,plan,0,0.
+                self._origin = tuple(j['angle'] for j in r.joints)
+                self._settle_ticks = 0
+                self._elapsed = 0.
+        self._hold_active = False
+        self._apply_runtime_interlock()
+        r.r1c4_prog_status = 'RUNNING' if self._traj_mode else 'STOPPED'
+
+    def _pendant_hold(self):
+        if self._runtime_mode is OperatingMode.SIMULATION:
+            r = self.get_current_robot()
+            self._freeze(r)
+            self._apply_runtime_interlock()
+            r.r1c4_prog_status = 'HELD'
+            self.statusBar().showMessage('HOLD · продолжение по START')
+
+    def _advance(self,r):
+        if not self._plan or self._loaded != self._source(r):
+            self._on_mode_changed(self.mode_combo.currentIndex())
+            self.statusBar().showMessage('Программа изменена. Требуется START')
+            return
+        q,v,linear = self._plan[self._step]
+        a = self._origin
+        self._elapsed += .02
+        if q is None:
+            self._fraction += .02/max(.02,v)
+        else:
+            duration = max(.25, 1.5*max(abs(x-y)/limit for x,y,limit in zip(a,q,(450,720,1300,2400))))
+            scale = self.gen_ovr_slider.value()/100 * v/100
+            self._fraction = min(1., self._fraction+.02*scale/duration)
+            t = self._fraction**2 * (3 - 2*self._fraction)
+            def interpolate(x,y):
+                return tuple(u+(w-u)*t for u,w in zip(x,y))
+            target = interpolate(a,q)
+            if linear:
+                try:
+                    xyz = interpolate(self._xyz(a),self._xyz(q))
+                    target = (*self._cart(xyz,'LIN')[:3],target[3])
+                except ValueError as exc:
+                    self._pendant_hold()
+                    self._plan = []
+                    self._alarm(str(exc))
+                    return
+            for j,value in zip(r.joints,target):
+                j['target'] = value
+        r.cycle_progress = 100*(self._step+min(1,self._fraction))/len(self._plan)
+        if self._fraction < 1:
+            return
+        if q is not None:
+            if any(abs(j['angle']-x) > .25 for j,x in zip(r.joints,q)):
+                self._settle_ticks += 1
+                if self._settle_ticks > 250:
+                    self._pendant_hold()
+                    self._plan = []
+                    self._alarm('SIM-111 · Позиция не достигнута за 5 секунд')
+                return
+            self._settle_ticks = 0
+            self._origin = q
+        self._step += 1
+        self._fraction = 0.
+        if self._step == len(self._plan):
+            r.cycles_done += 1
+            r.cycle_time_avg += (self._elapsed-r.cycle_time_avg)/r.cycles_done
+            r.logs.append(f'[{datetime.now():%H:%M:%S}] INFO: Завершён цикл {r.cycles_done} за {self._elapsed:.2f} с')
+            self._on_mode_changed(self.mode_combo.currentIndex())
+            self.statusBar().showMessage('Цикл завершён. Повтор по START')
+        elif self.single_step.isChecked():
+            self._pendant_hold()
+
 
     def _pdl2_save(self):
         path, _ = QFileDialog.getSaveFileName(self, 'Сохранить PDL2 программу',
@@ -3675,9 +4374,11 @@ END_PROGRAM"""
                                               '', 'PDL2 (*.pdl);;Текст (*.txt);;Все файлы (*.*)')
         if not path: return
         try:
-            with open(path, encoding='utf-8') as f:
+            with open(path, encoding='utf-8-sig') as f:
                 self.pdl2_editor.setPlainText(f.read())
-            self.statusBar().showMessage(f'PDL2 программа загружена: {path}')
+            self.mode_combo.setCurrentIndex(2)
+            self._on_mode_changed(2)
+            self.statusBar().showMessage(self.pdl2_console.toPlainText())
         except Exception as e:
             QMessageBox.critical(self, 'Ошибка загрузки', str(e))
 
@@ -3717,7 +4418,7 @@ END_PROGRAM"""
         mode_row.setSpacing(12)
         mode_row.addWidget(QLabel('Режим управления:'))
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(['🔧 MANUAL (ручной)', '⚙️ AUTO (синус)', '▶ TRAJECTORY (по точкам)'])
+        self.mode_combo.addItems(['Manual','Траектория по точкам','Траектория из файла'])
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         self.mode_combo.setMinimumWidth(220)
         mode_row.addWidget(self.mode_combo)
@@ -3754,50 +4455,13 @@ END_PROGRAM"""
             'background-color: %s; color: #14181F; border: 2px solid %s; '
             'border-radius: 8px; font-size: 12px; font-weight: bold;'
             % (self.colors['ok'].name(), self.colors['border'].name()))
-        self.estop_reset_btn.setToolTip('Сброс E-Stop: возобновить симуляцию')
+        self.estop_reset_btn.setToolTip('Сброс аварии без запуска')
         self.estop_reset_btn.clicked.connect(self._pendant_estop_reset)
         mode_row.addWidget(self.estop_reset_btn)
         lay.addLayout(mode_row)
         
-        # === СТАТУС СИСТЕМЫ ===
-        sys_grp = QGroupBox('Статус системы R1C-4')
-        sys_lay = QGridLayout(sys_grp)
-        self.r1c4_mode_lbl = QLabel('Режим: MANUAL')
-        self.r1c4_mode_lbl.setStyleSheet('font-weight: bold; font-size: 13px;')
-        self.r1c4_prog_lbl = QLabel('Программа: STOPPED')
-        self.r1c4_prog_lbl.setStyleSheet('font-weight: bold; font-size: 13px;')
-        self.r1c4_estop_lbl = QLabel('E-Stop ($SLI[9]): OK')
-        self.r1c4_estop_lbl.setStyleSheet('font-weight: bold; font-size: 13px;')
-        sys_lay.addWidget(self.r1c4_mode_lbl, 0, 0)
-        sys_lay.addWidget(self.r1c4_prog_lbl, 0, 1)
-        sys_lay.addWidget(self.r1c4_estop_lbl, 0, 2)
-        self.servo_btn = QPushButton('SERVO OFF')
-        self.servo_btn.setCheckable(True)
-        self.servo_btn.setEnabled(False)
-        self.servo_btn.setToolTip('В текущей безопасной конфигурации Servo On доступен только для валидированного command transport.')
-        self.servo_btn.toggled.connect(self._on_servo_toggled)
-        sys_lay.addWidget(self.servo_btn, 1, 0)
-        self.runtime_status_lbl = QLabel('SIMULATION / MuJoCo command owner: pendant')
-        self.runtime_status_lbl.setStyleSheet('font-weight: bold;')
-        sys_lay.addWidget(self.runtime_status_lbl, 1, 1, 1, 2)
-        lay.addWidget(sys_grp)
-        
-        # === PHYSICS MODE TOGGLE (#15: PyBullet физика — трение, инерция, перебег) ===
-        phys_row = QHBoxLayout()
-        self.chk_physics = QCheckBox('🔬 Физика MuJoCo v2 (трение, инерция, перебег звеньев)')
-        self.chk_physics.setToolTip(
-            'Включить физический движок MuJoCo для симуляции:\n'
-            '• Трение в суставах (frictionloss)\n'
-            '• Вязкое демпфирование (joint damping)\n'
-            '• Инерция звеньев (mass + inertia via mesh)\n'
-            '• Перебег/колебания при резкой остановке\n'
-            '• Гравитационные эффекты на J3 (вертикальная ось)\n'
-            'MuJoCo v2: аналитический решатель контактов (быстрее PyBullet)')
-        self.chk_physics.toggled.connect(self._toggle_physics)
-        phys_row.addWidget(self.chk_physics)
-        phys_row.addStretch()
-        lay.addLayout(phys_row)
-
+        self.runtime_status_lbl = QLabel()
+        self.r1c4_prog_lbl = QLabel('STOPPED')
         # === JOG-КНОПКИ (по образцу TP5: стрелки + «+»/«−», без джойстиков) ===
         self.jog_grp = QGroupBox('Ручное управление (JOG — кнопки +/−, только в MANUAL)')
         jog_lay = QGridLayout(self.jog_grp)
@@ -3854,19 +4518,26 @@ END_PROGRAM"""
         self.gen_ovr_slider = QSlider(Qt.Horizontal)
         self.gen_ovr_slider.setMinimum(1)
         self.gen_ovr_slider.setMaximum(100)
-        self.gen_ovr_slider.setValue(75)
+        self.gen_ovr_slider.setValue(100)
         self.gen_ovr_slider.setFixedWidth(120)
-        self.gen_ovr_lbl = QLabel('75%')
+        self.gen_ovr_lbl = QLabel('100%')
         self.gen_ovr_lbl.setStyleSheet('font-weight: bold;')
         self.gen_ovr_slider.valueChanged.connect(lambda v: self.gen_ovr_lbl.setText(f'{v}%'))
         motion_row.addWidget(self.gen_ovr_slider)
         motion_row.addWidget(self.gen_ovr_lbl)
-        # COORD selector (JOINT/BASE/TOOL/UFRAME)
-        motion_row.addWidget(QLabel('COORD:'))
-        self.coord_combo = QComboBox()
-        self.coord_combo.addItems(['JOINT', 'BASE', 'TOOL', 'UFRAME'])
-        self.coord_combo.setFixedWidth(90)
-        motion_row.addWidget(self.coord_combo)
+        self.gen_ovr_slider.setToolTip('General Override · коэффициент скорости программы и JOG')
+        self.drive = QPushButton('● DRIVE ON')
+        self.drive.setCheckable(True)
+        self.drive.setChecked(True)
+        self.drive.toggled.connect(self._drive_change)
+        motion_row.addWidget(self.drive)
+        self.single_step = QCheckBox('Шаг')
+        self.single_step.setToolTip('Одна команда или точка на каждое нажатие START')
+        motion_row.addWidget(self.single_step)
+        motion_row.addWidget(self.r1c4_prog_lbl)
+        load = QPushButton('Открыть .pdl')
+        load.clicked.connect(self._pdl2_load)
+        motion_row.addWidget(load)
         # START / HOLD buttons (как в TP5)
         motion_row.addStretch()
         self.start_btn = QPushButton('▶ START')
@@ -3884,7 +4555,7 @@ END_PROGRAM"""
         lay.addLayout(motion_row)
 
         # === ARM POSITION (по образцу TP5 Motion Page Basic) ===
-        pos_grp = QGroupBox('Текущая позиция робота (ARM_POS / ARM_JNTP)')
+        pos_grp = QGroupBox('Текущее положение рабочего органа')
         pos_lay = QGridLayout(pos_grp)
         pos_lay.setSpacing(4)
         self.arm_pos_labels = {}
@@ -3911,22 +4582,8 @@ END_PROGRAM"""
         axis_lay.addWidget(self.axis_table)
         mid_split.addWidget(axis_grp, 3)
         
-        # I/O Статус
-        io_grp = QGroupBox('Дискретные входы/выходы (I/O)')
-        io_lay = QGridLayout(io_grp)
-        self.io_labels = {}
-        io_items = [
-            ('GRIPPER_CLOSED', 'Захват закрыт'), ('GRIPPER_OPEN', 'Захват открыт'), 
-            ('LIMIT_X_PLUS', 'Концевик X+'), ('LIMIT_X_MINUS', 'Концевик X-'),
-            ('EXT_ENABLE', 'Внешнее разрешение'), ('SAFETY_DOOR', 'Дверь безопасности')
-        ]
-        for i, (key, desc) in enumerate(io_items):
-            lbl = QLabel('---')
-            lbl.setStyleSheet('font-weight: bold;')
-            self.io_labels[key] = lbl
-            io_lay.addWidget(QLabel(f'${key}'), i, 0)
-            io_lay.addWidget(lbl, i, 1)
-        mid_split.addWidget(io_grp, 2)
+        self.axis_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.axis_table.setMinimumHeight(160)
         lay.addLayout(mid_split)
         
         # === СЧЕТЧИКИ + АВАРИИ ===
@@ -3963,9 +4620,7 @@ END_PROGRAM"""
             self._runtime_mode = OperatingMode.SIMULATION
             self.control_arbiter.set_mode(OperatingMode.SIMULATION, owner='pendant')
             self.ros_state_worker.stop()
-            self._hold_active = False
-            self.runtime_status_lbl.setText('SIMULATION / MuJoCo command owner: pendant')
-            self.chk_physics.setEnabled(True)
+            self._on_mode_changed(self.mode_combo.currentIndex())
         elif idx == 1:
             self._runtime_mode = OperatingMode.REAL_READ_ONLY
             self.control_arbiter.set_mode(OperatingMode.REAL_READ_ONLY, owner='ros2')
@@ -3973,9 +4628,7 @@ END_PROGRAM"""
             self.ros_state_worker.start()
             self._hold_active = True
             self.runtime_status_lbl.setText('REAL ROBOT / READ-ONLY / awaiting /joint_states')
-            self.chk_physics.setChecked(False)
-            self.chk_physics.setEnabled(False)
-            self.servo_btn.setChecked(False)
+            self.drive.setChecked(False)
         else:
             self._runtime_mode = OperatingMode.REAL_LIVE_SYNC
             self.control_arbiter.set_mode(OperatingMode.REAL_LIVE_SYNC, owner='live_sync')
@@ -3985,11 +4638,9 @@ END_PROGRAM"""
             self.runtime_status_lbl.setText(
                 'REAL ROBOT / LIVE SYNC / LOCKED — adapter and safety chain required'
             )
-            self.chk_physics.setChecked(False)
-            self.chk_physics.setEnabled(False)
-            self.servo_btn.setChecked(False)
+            self.drive.setChecked(False)
         self._apply_runtime_interlock()
-        self._update_pendant_runtime_status()
+        self.st_sync.setText(('MuJoCo · симуляция','ROS 2 · чтение','Live Sync · заблокирован')[idx])
 
     def _apply_runtime_interlock(self):
         """Lock all command widgets unless the source is local Simulation."""
@@ -3997,24 +4648,16 @@ END_PROGRAM"""
         # The runtime selector is a source selector, not a motion command.  It
         # must remain enabled so the operator can leave Read Only/Live Sync.
         if hasattr(self, 'mode_combo'):
-            self.mode_combo.setEnabled(True)
-        if hasattr(self, 'jog_grp'):
-            self.jog_grp.setEnabled(simulation and self._manual_mode)
-        for name in ('start_btn', 'hold_btn', 'gen_ovr_slider', 'coord_combo', 'servo_btn',
+            self.mode_combo.setEnabled(simulation)
+        self.jog_grp.setEnabled(simulation and self._manual_mode and not self._hold_active)
+        for name in ('start_btn','hold_btn','gen_ovr_slider','drive',
                      'estop_btn', 'estop_reset_btn'):
             widget = getattr(self, name, None)
             if widget is not None:
                 widget.setEnabled(simulation)
+        r = self.get_current_robot()
+        self.drive.setEnabled(simulation and bool(r and r.r1c4_estop))
 
-    def _on_servo_toggled(self, enabled):
-        # Physical Servo On is deliberately fail-closed until a validated
-        # command transport and external safety chain are supplied.
-        if enabled:
-            self.servo_btn.setChecked(False)
-            QMessageBox.warning(self, 'Servo On заблокирован',
-                                'Физический command transport R1C-4 не реализован и не валидирован. '
-                                'Доступны только MuJoCo и read-only ROS 2.')
-        self._update_pendant_runtime_status()
 
     def _on_ros_joint_state(self, snapshot):
         self._ros_snapshot = snapshot
@@ -4028,73 +4671,10 @@ END_PROGRAM"""
             f"E-stop={'ACTIVE' if snap['estop'] else 'RESET'}"
         )
 
-    def _on_mode_changed(self, idx):
-        """Переключение режима управления: MANUAL / AUTO / TRAJECTORY."""
-        if self._runtime_mode is not OperatingMode.SIMULATION:
-            return
-        r = self.get_current_robot()
-        if r is None: return
-        if idx == 0:  # MANUAL
-            self._traj_mode = False
-            self._manual_mode = True
-            r.r1c4_mode = 'MANUAL'
-            r.r1c4_prog_status = 'STOPPED'
-            self.mode_badge.setText('🔧 MANUAL')
-            self.mode_badge.setStyleSheet(
-                'background-color: %s; color: #14181F; border-radius: 10px; '
-                'padding: 4px 14px; font-weight: bold; font-size: 11px;'
-                % self.colors['accent'].name())
-            # Включить jog-слайдеры
-            self.jog_grp.setEnabled(True)
-            self.statusBar().showMessage('Режим MANUAL: ручное управление суставами через JOG-слайдеры')
-        elif idx == 1:  # AUTO
-            self._traj_mode = False
-            self._manual_mode = False
-            r.r1c4_mode = 'AUTO'
-            r.r1c4_prog_status = 'RUNNING'
-            self.mode_badge.setText('⚙️ AUTO')
-            self.mode_badge.setStyleSheet(
-                'background-color: %s; color: #14181F; border-radius: 10px; '
-                'padding: 4px 14px; font-weight: bold; font-size: 11px;'
-                % self.colors['ok'].name())
-            self.jog_grp.setEnabled(False)
-            self.statusBar().showMessage('Режим AUTO: демо-анимация (синусоидальное движение)')
-        elif idx == 2:  # TRAJECTORY
-            path_issues = self._validate_trajectory_segments()
-            if path_issues:
-                QMessageBox.warning(
-                    self,
-                    'Траектория недостижима',
-                    'Запуск заблокирован. Исправьте переходы между точками:\n\n' + '\n'.join(path_issues)
-                )
-                self._traj_mode = False
-                self._manual_mode = True
-                r.r1c4_mode = 'MANUAL'
-                r.r1c4_prog_status = 'STOPPED'
-                self.mode_combo.blockSignals(True)
-                self.mode_combo.setCurrentIndex(0)
-                self.mode_combo.blockSignals(False)
-                return
-            self._traj_mode = True
-            self._manual_mode = False
-            r.r1c4_mode = 'AUTO'
-            r.r1c4_prog_status = 'RUNNING'
-            self.mode_badge.setText('▶ TRAJECTORY')
-            self.mode_badge.setStyleSheet(
-                'background-color: %s; color: #14181F; border-radius: 10px; '
-                'padding: 4px 14px; font-weight: bold; font-size: 11px;'
-                % self.colors['accent2'].name())
-            self.jog_grp.setEnabled(False)
-            self._traj_wp_idx = 0
-            self._traj_progress = 0.0
-            self._traj_approach_active = True
-            self._traj_approach_progress = 0.0
-            self._traj_approach_time = 0.0
-            self.statusBar().showMessage('Режим TRAJECTORY: переход из текущей позиции к стартовой точке W1')
 
     def _jog_increment(self, name):
         """Увеличить положение сустава на один целый шаг."""
-        if self._runtime_mode is not OperatingMode.SIMULATION or not getattr(self, '_manual_mode', False):
+        if self._runtime_mode is not OperatingMode.SIMULATION or not getattr(self, '_manual_mode', False) or self._hold_active:
             return
         r = self.get_current_robot()
         if r is None:
@@ -4112,7 +4692,7 @@ END_PROGRAM"""
 
     def _jog_decrement(self, name):
         """Уменьшить положение сустава на один целый шаг."""
-        if self._runtime_mode is not OperatingMode.SIMULATION or not getattr(self, '_manual_mode', False):
+        if self._runtime_mode is not OperatingMode.SIMULATION or not getattr(self, '_manual_mode', False) or self._hold_active:
             return
         r = self.get_current_robot()
         if r is None:
@@ -4138,7 +4718,7 @@ END_PROGRAM"""
 
     def _on_joint_edit_finished(self, name, edit):
         """Применить значение, введённое оператором в ячейку J1..J4."""
-        if self._runtime_mode is not OperatingMode.SIMULATION or not getattr(self, '_manual_mode', False):
+        if self._runtime_mode is not OperatingMode.SIMULATION or not getattr(self, '_manual_mode', False) or self._hold_active:
             return
         r = self.get_current_robot()
         if r is None:
@@ -4156,7 +4736,10 @@ END_PROGRAM"""
         for j in r.joints:
             if j['name'] != name:
                 continue
-            value = max(j['min'], min(j['max'], value))
+            if not j['min'] <= value <= j['max']:
+                self._alarm(f"SIM-101 · {name}: {value}, допустимо {j['min']}…{j['max']}")
+                edit.setText(str(j['angle']))
+                return
             j['target'] = value
             if not self._physics_enabled:
                 j['angle'] = value
@@ -4166,61 +4749,33 @@ END_PROGRAM"""
             return
 
 
-    def _update_joint_from_button(self, name):
-        """Обновить угол сустава по значению jog_values (как _on_pendant_slider)."""
-        if self._runtime_mode is not OperatingMode.SIMULATION:
-            return
-        r = self.get_current_robot()
-        if r is None: return
-        value = self.pendant_jog_values.get(name, 0)
-        for j in r.joints:
-            if j['name'] == name:
-                # value в диапазоне -10000..10000 → отображаем как min..max
-                ratio = (value + 10000) / 20000.0  # -10000→0, 0→0.5, +10000→1.0
-                real_val = j['min'] + ratio * (j['max'] - j['min'])
-                # Ограничить по лимитам сустава
-                real_val = max(j['min'], min(j['max'], real_val))
-                j['target'] = real_val
-                j['angle'] = real_val
-                self._update_jog_label(name, real_val)
-                break
-
-    def _on_pendant_slider(self, name, value):
-        """JOG-слайдер на пульте — ручное изменение угла сустава (только в MANUAL)."""
-        if self._runtime_mode is not OperatingMode.SIMULATION or not getattr(self, '_manual_mode', False):
-            return
-        r = self.get_current_robot()
-        if r is None: return
-        # Найти сустав по имени
-        for j in r.joints:
-            if j['name'] == name:
-                # value в диапазоне -10000..10000 → отображаем как min..max
-                ratio = value / 10000.0
-                real_val = j['min'] + ratio * (j['max'] - j['min'])
-                j['target'] = real_val
-                j['angle'] = real_val
-                self._update_jog_label(name, real_val)
-                break
-
     def _pendant_estop(self):
         """Simulation E-stop: latch alarm and freeze targets without fake hardware I/O."""
         if self._runtime_mode is not OperatingMode.SIMULATION:
             return
         r = self.get_current_robot()
         if r is None: return
+        if getattr(self,'_latched',False):
+            self._latched = False
+            self.estop_btn.setText('E-STOP')
+            self.statusBar().showMessage('Кнопка отпущена. Нажмите RESET')
+            return
         r.r1c4_estop = False
         self.control_arbiter.set_estop(True)
-        self._hold_active = True
-        for j in r.joints:
-            j['target'] = j['angle']
+        self._freeze(r)
+        self.drive.setChecked(False)
+        self._plan = []
+        self._alarm('SIM-001 · E-STOP')
         r.status = 'E-STOP АКТИВЕН'
         r.r1c4_prog_status = 'STOPPED'
         r.logs.append(f'[{datetime.now().strftime("%H:%M:%S")}] E-STOP: нажат на пульте R1C-4')
         self.estop_btn.setStyleSheet(
             'background-color: #8B0000; color: white; border: 3px solid #FF0000; '
             'border-radius: 8px; font-size: 16px; font-weight: bold;')
-        self.estop_btn.setText('⏹ STOPPED')
-        self.statusBar().showMessage('⛔ E-STOP активен! Симуляция остановлена. Нажмите RESET для возобновления.')
+        self.estop_btn.setText('Отжать E-STOP')
+        self._latched = True
+        self._apply_runtime_interlock()
+        self.statusBar().showMessage('Отожмите E-STOP, затем нажмите RESET')
         if hasattr(self, 'scada_schema'): self.scada_schema.update()
 
     def _pendant_estop_reset(self):
@@ -4229,9 +4784,13 @@ END_PROGRAM"""
             return
         r = self.get_current_robot()
         if r is None: return
+        if getattr(self,'_latched',False):
+            self.statusBar().showMessage('Сначала отожмите E-STOP')
+            return
         r.r1c4_estop = True
         self.control_arbiter.set_estop(False)
-        self._hold_active = True
+        self.clear_errors()
+        self._on_mode_changed(self.mode_combo.currentIndex())
         r.status = 'Готов к запуску'
         r.r1c4_prog_status = 'STOPPED'
         r.logs.append(f'[{datetime.now().strftime("%H:%M:%S")}] E-STOP: сброшен оператором')
@@ -4240,61 +4799,15 @@ END_PROGRAM"""
             'border-radius: 8px; font-size: 16px; font-weight: bold;'
             % self.colors['err'].name())
         self.estop_btn.setText('⏹ E-STOP')
-        self.statusBar().showMessage('RESET: авария сброшена; нажмите START для продолжения цикла')
+        self.statusBar().showMessage('RESET · проверьте DRIVE ON, затем нажмите START')
         if hasattr(self, 'scada_schema'): self.scada_schema.update()
 
-    def _toggle_physics(self, enabled):
-        """Включить/выключить физический движок PyBullet (#15)."""
-        self._physics_enabled = bool(enabled) and self.physics.available
-        r = self.get_current_robot()
-        if r:
-            for j in r.joints:
-                j['target'] = j['angle']
-        if self._physics_enabled:
-            if r and self.physics.connected:
-                positions_rad = [
-                    (j['angle'] / 1000.0 if j['kind'] == 'lin' else math.radians(j['angle']))
-                    for j in r.joints
-                ]
-                # Physics is enabled from the current displayed pose.  The
-                # old command target could belong to the previous mode (often
-                # J3=0), which made the freshly reset vertical slide travel
-                # toward that stale target on the first MuJoCo step.
-                for j in r.joints:
-                    j['target'] = j['angle']
-                self.physics.reset(positions_rad)
-            self.statusBar().showMessage('🔬 Физика MuJoCo v2 включена: трение, инерция, перебег')
-        else:
-            self.statusBar().showMessage('Физика MuJoCo v2 выключена')
-
-
-    def _pendant_start(self):
-        """START — запустить выполнение программы/симуляции (по образцу TP5)."""
-        if self._runtime_mode is not OperatingMode.SIMULATION:
-            return
-        r = self.get_current_robot()
-        if r is None: return
-        if not r.r1c4_estop:
-            QMessageBox.warning(self, 'START', 'E-Stop активен! Сначала нажмите RESET.')
-            return
-        self._hold_active = False
-        r.r1c4_prog_status = 'RUNNING'
-        self.statusBar().showMessage('▶ START: программа запущена')
-
-    def _pendant_hold(self):
-        """HOLD — приостановить выполнение (по образцу TP5)."""
-        if self._runtime_mode is not OperatingMode.SIMULATION:
-            return
-        r = self.get_current_robot()
-        if r is None: return
-        self._hold_active = True
-        for j in r.joints:
-            j['target'] = j['angle']
-        r.r1c4_prog_status = 'HELD'
-        self.statusBar().showMessage('⏸ HOLD: программа приостановлена')
 
     def _fill_error_tree(self, robot):
         self.err_tree.clear()
+        arch = QTreeWidgetItem(self.err_tree,[f'Архив ({len(robot.archive)})'])
+        for a in reversed(robot.archive):
+            QTreeWidgetItem(arch,[f"{a['time']}  {a['code']}  {a['msg']}"])
         if not robot.r1c4_alarms:
             warns = QTreeWidgetItem(self.err_tree)
             warns.setText(0, '⚠️ Активных аварий нет')
@@ -4339,7 +4852,7 @@ END_PROGRAM"""
     def _make_bottom_bar(self):
         bar = self.statusBar()
         self.st_status = QLabel('🟢 ОНЛАЙН')
-        self.st_sync = QLabel('🔄 R1C-4 Синхронизация: OK')
+        self.st_sync = QLabel('MuJoCo · симуляция')
         self.st_batt = QLabel('🔋 87 %')
         self.st_clock = QLabel('v3.4.0 | --:--:--')
         for wdg in (self.st_status, self.st_sync, self.st_batt, self.st_clock):
@@ -4526,33 +5039,6 @@ END_PROGRAM"""
                 singular_wps.append((i, wp, dist))
         return singular_wps
 
-    def _traj_playback_angles(self, r):
-        """Вычислить углы суставов из текущей позиции воспроизведения траектории.
-        
-        Циклически проходит по waypoint-ам, интерполируя линейно между ними.
-        Возвращает (j1, j2, j3, j4) или None если waypoints нет.
-        """
-        wps = r.waypoints
-        if len(wps) < 2:
-            return None
-        idx = self._traj_wp_idx % len(wps)
-        nxt = (idx + 1) % len(wps)
-        wp_cur = wps[idx]
-        wp_next = wps[nxt]
-        # Линейная интерполяция позиции TCP между waypoints
-        p = self._traj_progress
-        x = wp_cur['x'] + (wp_next['x'] - wp_cur['x']) * p
-        y = wp_cur['y'] + (wp_next['y'] - wp_cur['y']) * p
-        z = wp_cur['z'] + (wp_next['z'] - wp_cur['z']) * p
-        # IK
-        ik = self._scara_ik(x, y, z)
-        if ik is None:
-            # точка недосягаема — пропустить к следующему waypoint
-            self._traj_progress = 1.0
-            return None
-        j1, j2, j3 = ik
-        j4 = 0.0  # инструмент без вращения в playback
-        return j1, j2, j3, j4
 
     def sim_tick(self):
         r = self.get_current_robot()
@@ -4565,7 +5051,7 @@ END_PROGRAM"""
         live_sync = runtime_snapshot['mode'] is OperatingMode.REAL_LIVE_SYNC
         motion_enabled = (
             runtime_snapshot['mode'] is OperatingMode.SIMULATION
-            and bool(r.r1c4_estop)
+            and bool(r.r1c4_estop) and self.drive.isChecked()
             and not self._hold_active
         )
         if real_read_only:
@@ -4608,7 +5094,7 @@ END_PROGRAM"""
         elif not motion_enabled:
             self._update_status_panels(r)
         
-        speed = [0.25, 0.5, 0.75, 1.0][self.speed_combo.currentIndex()]
+        speed = self.gen_ovr_slider.value()/100
         # 20 мс таймер → scale = 20/80 = 0.25; инкремент = 0.06 * speed * 4 * 0.25 = 0.06 * speed
         self.sim_t += 0.06 * speed * 4 * 0.25
         t = self.sim_t
@@ -4617,75 +5103,9 @@ END_PROGRAM"""
             pass
         elif not motion_enabled:
             pass
-        elif self._manual_mode:
-            for j in r.joints:
-                j.setdefault('target', j['angle'])
-                if not self._physics_enabled:
-                    j['angle'] = j['target']
-
-        elif self._traj_mode and len(r.joints) >= 4:
-            wps = r.waypoints
-            if len(wps) >= 2:
-                if self._traj_approach_active:
-                    # Отдельный сегмент current_position -> W1. Робот не
-                    # телепортируется в начало пользовательской траектории.
-                    first = wps[0]
-                    first_ik = self._scara_ik(first['x'], first['y'], first['z'])
-                    if first_ik:
-                        target = (*first_ik, 0.0)
-                        current = [j['angle'] for j in r.joints[:4]]
-                        distances = []
-                        limits = [450.0, 720.0, 1300.0, 2400.0]
-                        for k in range(4):
-                            delta = abs(target[k] - current[k])
-                            if k == 2:
-                                distances.append(delta / limits[k])
-                            else:
-                                distances.append(math.radians(delta) / math.radians(limits[k]))
-                        if self._traj_approach_time <= 0.0:
-                            self._traj_approach_time = max(0.15, max(distances, default=0.15) / speed)
-                        self._traj_approach_progress = min(
-                            1.0, self._traj_approach_progress + 0.02 / self._traj_approach_time
-                        )
-                        for k, val in enumerate(target):
-                            j = r.joints[k]
-                            approach_val = current[k] + (val - current[k]) * self._traj_approach_progress
-                            j['target'] = max(j['min'], min(j['max'], approach_val))
-                            if not self._physics_enabled:
-                                j['angle'] = j['target']
-                        if self._traj_approach_progress >= 1.0:
-                            self._traj_approach_active = False
-                            self._traj_progress = 0.0
-                            self._traj_wp_idx = 0
-                            self.statusBar().showMessage('TRAJECTORY: стартовая позиция W1 достигнута, цикл запущен')
-                    else:
-                        self._traj_approach_active = False
-                        self.statusBar().showMessage('TRAJECTORY: W1 недостижима, переход пропущен')
-                else:
-                    idx = self._traj_wp_idx % len(wps)
-                    wp_cur, wp_next = wps[idx], wps[(idx + 1) % len(wps)]
-                    dist = math.hypot(wp_next['x'] - wp_cur['x'], wp_next['y'] - wp_cur['y'])
-                    seg_time = max(0.1, dist / (300.0 * speed))
-                    self._traj_progress += 0.02 / seg_time
-                    if self._traj_progress >= 1.0:
-                        self._traj_progress = 0.0
-                        self._traj_wp_idx = (idx + 1) % len(wps)
-
-                    angles = self._traj_playback_angles(r)
-                    if angles:
-                        for k, val in enumerate(angles):
-                            j = r.joints[k]
-                            j['target'] = max(j['min'], min(j['max'], val))
-                            if not self._physics_enabled:
-                                j['angle'] = j['target']
-
-        else:  # AUTO (синус)
-            for i, j in enumerate(r.joints):
-                mid = (j['min'] + j['max']) / 2
-                amp = (j['max'] - j['min']) * 0.22
-                j['target'] = mid + amp * math.sin(t * (0.5 + 0.2 * i) + i * 1.3)
-                if not self._physics_enabled:
-                    j['angle'] = j['target']
+        elif self._traj_mode:
+            self._advance(r)
+            motion_enabled = not self._hold_active
 
         # Состояние покоя: в MANUAL/HOLD при совпадении target и фактической
         # позиции робот не движется, поэтому датчики должны удерживать значения.
@@ -4712,6 +5132,11 @@ END_PROGRAM"""
                  else math.radians(j.get('target', j['angle'])))
                 for j in r.joints
             ]
+            if self._manual_mode:
+                for i,rate in enumerate((450,720,1.3,2400)):
+                    step = .02*speed*(rate if i==2 else math.radians(rate))
+                    current = self.physics.data.ctrl[i]
+                    target_rad[i] = min(current+step,max(current-step,target_rad[i]))
             self.physics.set_target_positions(target_rad)
             positions, velocities = self.physics.step(self.physics.PHYSICS_SUBSTEPS)
 
@@ -4739,23 +5164,6 @@ END_PROGRAM"""
                         j['temp'] = 34 + 3 * abs(math.sin(t * 0.1 + i)) + random.uniform(-0.2, 0.2)
                     r.r1c4_axes[i]['temp'] = j['temp']
 
-        elif motion_enabled:
-            # Без физики — в движении моделируем динамику, в покое удерживаем
-            # последнее стабильное значение без случайного дрожания.
-            for i, j in enumerate(r.joints):
-                if self._robot_stationary:
-                    j.setdefault('rest_load', max(2.0, min(97.0, j['load'])))
-                    j.setdefault('rest_temp', float(j['temp']))
-                    j['load'] = j['rest_load']
-                    j['temp'] = j['rest_temp']
-                else:
-                    j['load'] = max(2, min(97, 30 + 20 * abs(math.sin(t * 0.5 + i)) + random.uniform(-3, 5)))
-                    j['temp'] = 34 + 4 * abs(math.sin(t * 0.1 + i)) + random.uniform(-0.2, 0.2)
-                r.r1c4_axes[i]['pos'] = j['angle']
-                r.r1c4_axes[i]['speed'] = 0.0 if self._manual_mode else abs(15 * math.cos(t * 0.5 + i))
-                r.r1c4_axes[i]['curr'] = j['load'] / 10.0
-                r.r1c4_axes[i]['temp'] = j['temp']
-
         else:
             # Робот стоит. Значения фиксированы, чтобы неподвижный робот не
             # «рандомился» на экране.
@@ -4778,7 +5186,7 @@ END_PROGRAM"""
 
         
         if not self._robot_stationary:
-            r.cycle_progress = (r.cycle_progress + 0.35 * speed) % 100
+
             r.vacuum = max(0, 4.8 + 0.6 * math.sin(t * 0.9) + random.uniform(-0.1, 0.1))
             r.current_a = max(0.5, 3.4 + 1.2 * math.sin(t * 0.7) + random.uniform(-0.2, 0.2))
         else:
@@ -4788,10 +5196,10 @@ END_PROGRAM"""
             r.rest_current_a = r.current_a
 
         # Энергия интегрируется независимо от того, открыта ли вкладка.
-        self._update_energy_monitor(r, 0.02)
+        if not (real_read_only or live_sync):
+            self._update_energy_monitor(r, 0.02)
         
-        if r.cycle_progress < 1.0:
-            r.cycles_done += 1
+
             
         # Статус R1C-4
         crit = any(j['load'] >= 88 for j in r.joints)
@@ -4810,9 +5218,7 @@ END_PROGRAM"""
             r.r1c4_prog_status = 'STOPPED'
             col = self.colors['err']
         else:
-            r.status = 'Перегрузка!' if crit else ('Внимание' if warn else 'Автоматический цикл')
-            if not self._hold_active:
-                r.r1c4_prog_status = 'RUNNING'
+            r.status = 'Перегрузка!' if crit else r.r1c4_mode+' · '+r.r1c4_prog_status
             col = self.colors['err'] if crit else (self.colors['warn'] if warn else self.colors['ok'])
             
         self.ov_status.setText(f'● {r.status}')
@@ -4823,17 +5229,11 @@ END_PROGRAM"""
             self.st_batt.setText(f'🔋 {r.battery:.0f} %')
         
         # Обновление UI R1C-4
-        mode_col = self.colors['ok'] if r.r1c4_mode == 'AUTO' else self.colors['warn']
-        self.r1c4_mode_lbl.setText(f'Режим: {r.r1c4_mode}')
-        self.r1c4_mode_lbl.setStyleSheet(f'font-weight: bold; font-size: 13px; color: {mode_col.name()};')
-        
+
         self.r1c4_prog_lbl.setText(f'Программа: {r.r1c4_prog_status}')
         self.r1c4_prog_lbl.setStyleSheet(f'font-weight: bold; font-size: 13px; color: {self.colors["accent"].name()};')
         
-        estop_text = 'OK ($SLI[9]=1)' if r.r1c4_estop else 'АКТИВЕН ($SLI[9]=0)'
-        estop_col = self.colors['ok'] if r.r1c4_estop else self.colors['err']
-        self.r1c4_estop_lbl.setText(f'E-Stop: {estop_text}')
-        self.r1c4_estop_lbl.setStyleSheet(f'font-weight: bold; font-size: 13px; color: {estop_col.name()};')
+
         
         # Таблица осей
         self.axis_table.setRowCount(len(r.r1c4_axes))
@@ -4844,12 +5244,7 @@ END_PROGRAM"""
             self.axis_table.setItem(i, 3, QTableWidgetItem(f"{ax['curr']:.1f}"))
             self.axis_table.setItem(i, 4, QTableWidgetItem(f"{ax['temp']:.1f}"))
             
-        # I/O
-        for key, lbl in self.io_labels.items():
-            val = r.r1c4_io.get(key, False)
-            lbl.setText('ДА' if val else 'НЕТ')
-            lbl.setStyleSheet(f"font-weight: bold; color: {self.colors['ok'].name() if val else self.colors['dim'].name()};")
-            
+
         # Таблица суставов (обзор)
         self.joint_table.setRowCount(len(r.joints))
         for i, j in enumerate(r.joints):
@@ -4864,6 +5259,12 @@ END_PROGRAM"""
                 
         # SCADA-таблицы (4 категории)
         self._update_scada_tabs(r)
+        self._refresh_summary(r,not (live_sync or real_read_only))
+        r.uptime_h += .02/3600
+        for key,label in self.stat_vals.items():
+            value = getattr(r,key)
+            label.setText(f'{value:.2f} с' if key=='cycle_time_avg' else
+                          f'{value:.3f} ч' if key=='uptime_h' else str(value))
                 
         self._build_alarm_strip(r)
 
@@ -4914,7 +5315,7 @@ END_PROGRAM"""
 
         self._log_tick += 1
         if self._log_tick % 80 == 0:
-            msgs = [('INFO', f'Цикл #{r.cycles_done} завершён за {r.cycle_time_avg:.1f} с')]
+            msgs = []
             if not r.r1c4_estop:
                 msgs.append(('ERROR', 'Сработал аварийный стоп E-Stop ($SLI[9])'))
             elif crit:
@@ -4943,19 +5344,8 @@ END_PROGRAM"""
                     item.setText(f"{j['angle']:+.1f}")
 
     def emergency_stop(self):
-        if self._runtime_mode is not OperatingMode.SIMULATION:
-            return
-        r = self.get_current_robot()
-        if r:
-            r.r1c4_estop = False
-            self.control_arbiter.set_estop(True)
-            self._hold_active = True
-            for j in r.joints:
-                j['target'] = j['angle']
-            r.status = 'Экстренный стоп'
-            r.logs.append(f'[{datetime.now().strftime("%H:%M:%S")}] ERROR: ЭКСТРЕННЫЙ СТОП по команде оператора')
-            QMessageBox.warning(self, 'E-STOP', f'Робот {r.name} остановлен. Сигнал $SLI[9] активирован.')
-            self._render_logs()
+        if not getattr(self,'_latched',False):
+            self._pendant_estop()
 
     def _load_traj_table(self):
         r = self.get_current_robot()
@@ -4977,11 +5367,12 @@ END_PROGRAM"""
         row, col = item.row(), item.column()
         if not (0 <= row < len(r.waypoints)): return
         wp = r.waypoints[row]
+        previous = wp.copy()
         text = item.text().strip()
         try:
             if col == 1:
                 t = text.upper()
-                if t not in ('PTP', 'LIN', 'CIRC'): raise ValueError
+                if t not in ('PTP', 'LIN'): raise ValueError
                 wp['type'] = t
             elif col in (2, 3, 4):
                 val = float(text)
@@ -4991,23 +5382,20 @@ END_PROGRAM"""
                     wp['y'] = val
                 else:  # Z
                     wp['z'] = val
-                # Ограничить (x, y) до annular sector досягаемости
-                if col in (2, 3) and hasattr(self, 'traj_canvas'):
-                    clamped_x, clamped_y = self.traj_canvas._clamp_to_reach(wp['x'], wp['y'])
-                    if abs(clamped_x - wp['x']) > 0.1 or abs(clamped_y - wp['y']) > 0.1:
-                        wp['x'] = clamped_x
-                        wp['y'] = clamped_y
-                        self._loading_table = True
-                        if col == 2:
-                            item.setText(f"{wp['x']:.1f}")
-                        else:
-                            item.setText(f"{wp['y']:.1f}")
-                        self._loading_table = False
+                self._cart((wp['x'],wp['y'],wp['z']),f'W{row+1}')
             elif col == 5:
-                wp['v'] = max(1, min(100, int(float(text))))
+                v = float(text)
+                if not 1<=v<=100 or not v.is_integer():
+                    raise ValueError('SIM-103 · Скорость должна быть целой от 1 до 100')
+                wp['v'] = int(v)
             elif col == 6:
-                wp['blend'] = max(0, float(text))
-        except ValueError:
+                blend = float(text)
+                if not math.isfinite(blend) or blend<0:
+                    raise ValueError('SIM-110 · Недопустимый Blend')
+                wp['blend'] = blend
+        except ValueError as exc:
+            r.waypoints[row] = previous
+            self._alarm(str(exc) if str(exc).startswith('SIM-') else 'SIM-110 · Неверный формат точки')
             self._load_traj_table()
             return
         self.traj_canvas.update()
@@ -5203,7 +5591,7 @@ END_PROGRAM"""
         if r is None: return
         flt = self.log_filter.currentText()
         if not r.logs:
-            seed = [('INFO', f'{r.name} инициализирован, кинематика: {r.robot_type}'), ('INFO', 'Связь с R1C-4 установлена (Modbus TCP)'), ('WARN', 'Рекомендуется калибровка датчика J1')]
+            seed = [('INFO', f'{r.name} · симуляция, физический контроллер не подключён')]
             r.logs = [f'[--:--:--] {lvl}: {m}' for lvl, m in seed]
         lines = [l for l in r.logs if flt == 'Все' or f' {flt}:' in l]
         self.log_view.setPlainText('\n'.join(lines[-300:]))
@@ -5223,15 +5611,20 @@ END_PROGRAM"""
 
     def clear_errors(self):
         r = self.get_current_robot()
-        r.r1c4_alarms = []
-        r.errors_shift = 0
+        active = [a for a in r.r1c4_alarms if a['code']=='SIM-001' and not r.r1c4_estop]
+        r.archive.extend(a for a in r.r1c4_alarms if a not in active)
+        r.r1c4_alarms = active
         self._fill_error_tree(r)
 
     def export_errors(self):
         path, _ = QFileDialog.getSaveFileName(self, 'Экспорт ошибок', 'errors.txt', 'TXT (*.txt)')
         if path:
             with open(path, 'w', encoding='utf-8') as f:
-                f.write('Ошибки робота R1C-4 (см. дерево в приложении)\n')
+                r = self.get_current_robot()
+                for title,items in [('Активные',r.r1c4_alarms),('Архив',r.archive)]:
+                    f.write(title+'\n')
+                    for alarm in items:
+                        f.write("{time}  {code}  {msg}\n".format(**alarm))
 
     def save_project(self):
         path, _ = QFileDialog.getSaveFileName(self, 'Сохранить проект', 'project.json', 'JSON (*.json)')
@@ -5250,11 +5643,26 @@ END_PROGRAM"""
         try:
             with open(path, encoding='utf-8') as f:
                 data = json.load(f)
-            self.robots = [Robot.from_dict(d) for d in data.get('robots', [])]
-            self.current_robot_index = data.get('current_index', 0)
+            robots = [Robot.from_dict(d) for d in data.get('robots', [])]
+            idx = data.get('current_index',0)
+            if robots and not (isinstance(idx,int) and 0 <= idx < len(robots)):
+                raise ValueError('Некорректный индекс робота')
+            for robot in robots:
+                self._checked([j['angle'] for j in robot.joints],'проект')
+                for j,axis in zip(robot.joints,JOINT_DEFAULTS['SCARA']):
+                    for key in ('name','kind','min','max'):
+                        j[key] = axis[key]
+                if robot.waypoints:
+                    self._points(robot)
+            self.robots,self.current_robot_index = robots,idx
             if not self.robots:
                 # Если файл пуст — создать дефолтный SCARA
                 self.add_robot('COMAU Rebel-S6', 'SCARA')
+            self._plan = []
+            self._hold_active = True
+            if getattr(self,'_latched',False):
+                self.get_current_robot().r1c4_estop = False
+            self._on_mode_changed(self.mode_combo.currentIndex())
             self.refresh_all()
             QMessageBox.information(self, 'Успех', 'Проект загружен.')
         except Exception as e:

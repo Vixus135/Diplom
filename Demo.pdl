@@ -1,0 +1,11 @@
+PROGRAM Demo
+VAR
+  height : REAL
+BEGIN
+  height := 80
+  $PROG_SPD_OVR := 50
+  MOVE TO {10, 35, height, 0}
+  DELAY 300
+  MOVE TO {-20, 70, 40, 15}
+  MOVE TO {0, 0, 0, 0}
+END Demo
