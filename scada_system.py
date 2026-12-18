@@ -6,8 +6,15 @@ live snapshots.
 """
 from __future__ import annotations
 
-import math
-import random
+from control_runtime import OperatingMode
+
+# ACOPOS export, parameters 40, 57, 55 (motor code, rated A, Nm/A).
+MOTORS = (
+    ('TMG CR82397915', 5.703125, .227294921875),
+    ('TMG CR82397911', 3.09375, .22998046875),
+    ('TMG CR82397901', 1.40625, .246826171875),
+    ('TMG CR82397901', 1.40625, .24755859375),
+)
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
@@ -81,17 +88,15 @@ class ScadaSystemMixin:
         gl = QVBoxLayout(page)
         gl.setContentsMargins(10, 10, 10, 10)
         gl.setSpacing(8)
-        info = QLabel('Серводвигатели и приводы осей J1–J4 REBEL S6-0.75\n'
-                      'J1/J2 — плечо/предплечье (вращение в горизонтальной плоскости)\n'
-                      'J3 — вертикальный ход Z 200 мм, усилие 160 Н (призматическая ось)\n'
-                      'J4 — вращение инструмента (SPindle / Tool axis)')
+        info = QLabel('Ток модели масштабирован по номиналу ACOPOS. Усилие привода MuJoCo указано в Н·м, для J3 в Н.')
+        info.setWordWrap(True)
         info.setStyleSheet('background-color: %s; color: %s; border-radius: 6px; padding: 6px;' % (self.colors['card2'].name(), self.colors['dim'].name()))
         gl.addWidget(info)
 
         # Таблица приводов J1..J4 + J5..J6 placeholder для расширения
         self.servo_table = QTableWidget(0, 7)
         self.servo_table.setHorizontalHeaderLabels(
-            ['Ось', 'Назначение', 'Ток (А)', 'Момент (Н·м)', 'Скор. (°/с)', 'T обм. (°C)', 'T драйв. (°C)']
+            ['Ось', 'Двигатель', 'Ток, А', 'Н·м / Н', '°/с или мм/с', 't, °C', 'I / Iном']
         )
         self.servo_table.verticalHeader().setVisible(False)
         self.servo_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -130,16 +135,14 @@ class ScadaSystemMixin:
         gl = QVBoxLayout(page)
         gl.setContentsMargins(10, 10, 10, 10)
         gl.setSpacing(8)
-        info = QLabel('Редукторы и механические узлы REBEL S6-0.75\n'
-                      'Передаточные отношения и типы редукторов: UNKNOWN — паспорт/телеметрия не подключены\n'
-                      'J3: кинематическая модель имеет вертикальный ход; фактическая передача: UNKNOWN\n'
-                      'Состояние узлов: NOT CONNECTED (нет диагностического канала R1C-4)')
+        info = QLabel('Путь суммируется за сеанс по изменениям положения. Номинал относится к двигателю, нагрузка — к модели.')
+        info.setWordWrap(True)
         info.setStyleSheet('background-color: %s; color: %s; border-radius: 6px; padding: 6px;' % (self.colors['card2'].name(), self.colors['dim'].name()))
         gl.addWidget(info)
 
         self.mech_table = QTableWidget(0, 5)
         self.mech_table.setHorizontalHeaderLabels(
-            ['Ось', 'Механика', 'Наработка', 'Смазка', 'Вибрация']
+            ['Ось', 'Узел', 'Путь', 'Iном, А', 'Kt, Н·м/А']
         )
         self.mech_table.verticalHeader().setVisible(False)
         self.mech_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -154,8 +157,8 @@ class ScadaSystemMixin:
         to_grp = QGroupBox('Техническое обслуживание')
         tol = QGridLayout(to_grp)
         self.mech_to_labels = {}
-        rows = [('J1 — плечо', 'UNKNOWN'), ('J2 — предплечье', 'UNKNOWN'),
-                ('J3 — вертикальная ось', 'UNKNOWN'), ('J4 — инструмент', 'UNKNOWN')]
+        rows = [('J1 — плечо', '—'), ('J2 — предплечье', '—'),
+                ('J3 — вертикальная ось', '—'), ('J4 — инструмент', '—')]
         for i, (k, v) in enumerate(rows):
             tol.addWidget(QLabel(k), i, 0)
             lab = QLabel(v); lab.setStyleSheet('font-weight: bold;')
@@ -163,7 +166,7 @@ class ScadaSystemMixin:
             self.mech_to_labels[k] = lab
         gl.addWidget(to_grp)
         page.setLayout(gl)
-        self.scada_tabs.addTab(page, '⚙️ Редукторы')
+        self.scada_tabs.addTab(page, '⚙️ Механика')
 
     # --- SCADA: вкладка "Энкодеры и питание" ---
     def _build_scada_tab_encoder_power(self):
@@ -171,10 +174,8 @@ class ScadaSystemMixin:
         gl = QVBoxLayout(page)
         gl.setContentsMargins(10, 10, 10, 10)
         gl.setSpacing(8)
-        info = QLabel('Энкодеры, питание, тормоза и реле безопасности\n'
-                      'Тип, разрядность и батарейное резервирование энкодеров: UNKNOWN\n'
-                      'R1C-4: доступность Ethernet/опций требует проверки на конкретном контроллере\n'
-                      'Ниже не отображаются неподтверждённые live-значения')
+        info = QLabel('Энкодеры показывают положения осей. Сигналы шкафа и тормозов в Simulation условные.')
+        info.setWordWrap(True)
         info.setStyleSheet('background-color: %s; color: %s; border-radius: 6px; padding: 6px;' % (self.colors['card2'].name(), self.colors['dim'].name()))
         gl.addWidget(info)
 
@@ -184,7 +185,7 @@ class ScadaSystemMixin:
         self.enc_labels = {}
         for i, n in enumerate(['J1', 'J2', 'J3', 'J4']):
             egl.addWidget(QLabel(f'Энкодер {n}'), i, 0)
-            lab = QLabel('UNKNOWN · NOT CONNECTED')
+            lab = QLabel('—')
             lab.setStyleSheet('font-weight: bold; color: %s;' % self.colors['dim'].name())
             egl.addWidget(lab, i, 1)
             self.enc_labels[n] = lab
@@ -194,11 +195,11 @@ class ScadaSystemMixin:
         pw_grp = QGroupBox('Питание шкафа и DC Bus')
         pgl = QGridLayout(pw_grp)
         self.pw_labels = {}
-        rows = [('Напряжение DC Bus', 'UNKNOWN', ''),
-                ('Питание шкафа 230V AC', 'UNKNOWN', ''),
-                ('Батарея энкодеров', 'UNKNOWN', ''),
-                ('Температура внутри R1C-4', 'UNKNOWN', ''),
-                ('Заряд батареи R1C-4 (CMOS)', 'UNKNOWN', '')]
+        rows = [('Напряжение DC Bus', '—', ''),
+                ('Питание шкафа 230V AC', '—', ''),
+                ('Батарея энкодеров', '—', ''),
+                ('Температура внутри R1C-4', '—', ''),
+                ('Заряд батареи R1C-4 (CMOS)', '—', '')]
         for i, (k, v, u) in enumerate(rows):
             pgl.addWidget(QLabel(k), i, 0)
             lab = QLabel(v + (' ' + u if u else ''))
@@ -216,7 +217,7 @@ class ScadaSystemMixin:
                  ('Light Curtain (вход)', None), ('E-Stop chain', None)]
         for i, (k, val) in enumerate(items):
             bkl.addWidget(QLabel(k), i, 0)
-            lab = QLabel('UNKNOWN · NOT CONNECTED')
+            lab = QLabel('—')
             lab.setStyleSheet('font-weight: bold; color: %s;' % self.colors['dim'].name())
             bkl.addWidget(lab, i, 1)
             self.bk_labels[k] = lab
@@ -230,21 +231,19 @@ class ScadaSystemMixin:
         gl = QVBoxLayout(page)
         gl.setContentsMargins(10, 10, 10, 10)
         gl.setSpacing(8)
-        info = QLabel('Пневматическая система REBEL S6\n'
-                      'Наличие пневмолиний, разъёмов и датчиков зависит от комплектации\n'
-                      'Давления, расход и времена клапанов: UNKNOWN без I/O/датчиков контроллера\n'
-                      'Экран не является подтверждением физического состояния пневматики')
+        info = QLabel('Пневматика в Simulation — учебный сценарий с захватом. В ROS данные I/O не поступают.')
+        info.setWordWrap(True)
         info.setStyleSheet('background-color: %s; color: %s; border-radius: 6px; padding: 6px;' % (self.colors['card2'].name(), self.colors['dim'].name()))
         gl.addWidget(info)
 
         pn_grp = QGroupBox('Датчики давления и вакуума')
         pnl = QGridLayout(pn_grp)
         self.pn_labels = {}
-        rows = [('Давление магистрали (AIR-1)', 'UNKNOWN'),
-                ('Давление на gripper (AIR-2)', 'UNKNOWN'),
-                ('Вакуум (Vacuum-1)', 'UNKNOWN'),
-                ('Вакуум (Vacuum-2)', 'UNKNOWN'),
-                ('Расход воздуха', 'UNKNOWN')]
+        rows = [('Давление магистрали (AIR-1)', '—'),
+                ('Давление на gripper (AIR-2)', '—'),
+                ('Вакуум (Vacuum-1)', '—'),
+                ('Вакуум (Vacuum-2)', '—'),
+                ('Расход воздуха', '—')]
         for i, (k, v) in enumerate(rows):
             pnl.addWidget(QLabel(k), i, 0)
             lab = QLabel(v); lab.setStyleSheet('font-weight: bold;')
@@ -256,10 +255,10 @@ class ScadaSystemMixin:
         vl_grp = QGroupBox('Электроклапаны (24VDC, время срабатывания)')
         vll = QGridLayout(vl_grp)
         self.vl_labels = {}
-        rows = [('Y1 — Вакуум ON/OFF', 'UNKNOWN'),
-                ('Y2 — Gripper OPEN', 'UNKNOWN'),
-                ('Y3 — Gripper CLOSE', 'UNKNOWN'),
-                ('Y4 — Blow-off (сдув)', 'UNKNOWN')]
+        rows = [('Y1 — Вакуум ON/OFF', '—'),
+                ('Y2 — Gripper OPEN', '—'),
+                ('Y3 — Gripper CLOSE', '—'),
+                ('Y4 — Blow-off (сдув)', '—')]
         for i, (k, v) in enumerate(rows):
             vll.addWidget(QLabel(k), i, 0)
             lab = QLabel(v); lab.setStyleSheet('font-weight: bold;')
@@ -278,92 +277,56 @@ class ScadaSystemMixin:
         self.scada_grip = {}
 
     def _build_alarm_strip(self, robot):
-        while self.alarm_strip.count():
-            item = self.alarm_strip.takeAt(0)
-            if item.widget(): item.widget().deleteLater()
-        if robot is None: return
-        warn = sum(1 for j in robot.joints if 70 <= j['load'] < 88 or j['temp'] > 40)
-        crit = sum(1 for j in robot.joints if j['load'] >= 88)
-        badges = [('CRIT', crit, self.colors['err']), ('WARN', warn, self.colors['warn']), ('INFO', 1, self.colors['accent']), ('OK', 1, self.colors['ok'])]
-        for name, n, col in badges:
-            b = QLabel(f'{name}: {n}')
-            b.setStyleSheet('background-color: %s; color: #14181F; border-radius: 8px; padding: 4px 14px; font-weight: bold; font-size: 11px;' % col.name())
-            b.setFixedHeight(24)
-            self.alarm_strip.addWidget(b)
-        self.alarm_strip.addStretch()
+        if not hasattr(self,'alarm_summary'):
+            self.alarm_summary = QLabel()
+            self.alarm_strip.addWidget(self.alarm_summary)
+        if robot:
+            self.alarm_summary.setText(getattr(self,'_diag_last','') or 'Ожидание диагностики')
 
+    @staticmethod
+    def _fill_row(table,row,values):
+        for col,value in enumerate(values):
+            item=table.item(row,col)
+            if item is None:
+                item=QTableWidgetItem()
+                item.setTextAlignment(Qt.AlignCenter)
+                table.setItem(row,col,item)
+            item.setText(value)
+            item.setToolTip(value)
 
-    def _update_scada_tabs(self, r):
-        """Refresh SCADA views with an explicit source and trust label."""
-        from control_runtime import OperatingMode
-        mode = getattr(self, '_runtime_mode', OperatingMode.SIMULATION)
-        simulation = mode is OperatingMode.SIMULATION
-        source = 'SIMULATED' if simulation else ('LIVE FEEDBACK' if mode is OperatingMode.REAL_LIVE_SYNC else 'ROS 2 FEEDBACK')
-        if hasattr(self, 'scada_sync'):
-            if simulation:
-                text = '🟡 Источник: SIMULATION · значения модели/оценки · R1C-4: NOT CONNECTED'
-            elif mode is OperatingMode.REAL_LIVE_SYNC:
-                text = '🔒 Источник: LIVE SYNC LOCKED · feedback only · command transport: NOT CONNECTED'
-            else:
-                text = '🔵 Источник: READ ONLY · /joint_states · command path: LOCKED'
-            self.scada_sync.setText(text)
-        if hasattr(self, 'servo_table'):
-            axis_names = {
-                'J1': 'Плечо (θ1)', 'J2': 'Предплечье (θ2)',
-                'J3': 'Вертикальный ход Z', 'J4': 'Вращение инструмента',
-            }
-            self.servo_table.setRowCount(len(r.joints))
-            for i, j in enumerate(r.joints):
-                if simulation:
-                    vals = [j['name'], axis_names.get(j['name'], '—'),
-                            f"{r.r1c4_axes[i].get('curr', 0.0):.2f} (EST.)",
-                            'UNKNOWN (EST.)',
-                            f"{r.r1c4_axes[i].get('speed', 0.0):.1f} (EST.)",
-                            f"{j.get('temp', 0.0):.1f} (EST.)", 'UNKNOWN']
-                else:
-                    # Joint positions/speeds may be available from JointState;
-                    # effort, torque and temperatures are not inferred.
-                    vals = [j['name'], axis_names.get(j['name'], '—'),
-                            'UNKNOWN', 'UNKNOWN',
-                            f"{r.r1c4_axes[i].get('speed', 0.0):.1f} (FEEDBACK)",
-                            'UNKNOWN', 'UNKNOWN']
-                for k, v in enumerate(vals):
-                    it = QTableWidgetItem(v)
-                    it.setTextAlignment(Qt.AlignCenter)
-                    if k in (2, 3, 5, 6):
-                        it.setForeground(self.colors['dim'])
-                    self.servo_table.setItem(i, k, it)
-            for n in ('J1', 'J2', 'J3', 'J4'):
-                if n in self.fe_labels:
-                    self.fe_labels[n].setText('SIMULATED · n/a' if simulation else 'UNKNOWN · NO FEEDBACK CHANNEL')
-                    self.fe_labels[n].setStyleSheet('font-weight: bold; color: %s;' % self.colors['dim'].name())
-
-        if hasattr(self, 'mech_table'):
-            rows = [('J1', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN'),
-                    ('J2', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN'),
-                    ('J3', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN'),
-                    ('J4', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN')]
-            self.mech_table.setRowCount(len(rows))
-            for i, row in enumerate(rows):
-                for k, value in enumerate(row):
-                    it = QTableWidgetItem(value)
-                    it.setTextAlignment(Qt.AlignCenter)
-                    if k > 0:
-                        it.setForeground(self.colors['dim'])
-                    self.mech_table.setItem(i, k, it)
-
-        if hasattr(self, 'enc_labels'):
-            for lab in self.enc_labels.values():
-                lab.setText('SIMULATED · POSITION MODEL' if simulation else 'UNKNOWN · NOT CONNECTED')
-        if hasattr(self, 'pw_labels'):
-            for lab in self.pw_labels.values():
-                lab.setText('UNKNOWN · NOT CONNECTED')
-        if hasattr(self, 'bk_labels'):
-            for lab in self.bk_labels.values():
-                lab.setText('UNKNOWN · NOT CONNECTED')
-        if hasattr(self, 'pn_labels'):
-            for lab in self.pn_labels.values():
-                lab.setText('UNKNOWN · NOT CONNECTED')
-        if hasattr(self, 'vl_labels'):
-            for lab in self.vl_labels.values():
-                lab.setText('UNKNOWN · NOT CONNECTED')
+    def _update_scada_tabs(self,r):
+        sim=self._runtime_mode is OperatingMode.SIMULATION
+        self.scada_sync.setText('MuJoCo · расчётные значения и модель I/O' if sim else self._feedback)
+        self.servo_table.setRowCount(4)
+        self.mech_table.setRowCount(4)
+        active=self.drive.isChecked() and r.r1c4_estop
+        gripped=r.r1c4_io.get('GRIPPER_CLOSED',False) and active
+        for i,(j,axis) in enumerate(zip(r.joints,r.r1c4_axes)):
+            unit=' мм' if i==2 else '°'
+            name=j['name']
+            model,rated,kt=MOTORS[i]
+            valid=sim or self._fresh
+            pos=f"{j['angle']:.2f}{unit}" if valid else 'нет данных'
+            self.enc_labels[name].setText(pos)
+            speed=f"{axis['speed']:.2f}" if valid and (sim or axis.get('has_velocity')) else '—'
+            effort=axis.get('effort') if valid else None
+            self._fill_row(self.servo_table,i,[name,model,
+                f"{axis['curr']:.2f}" if sim else '—',
+                f'{effort:.3f}' if effort is not None else '—',speed,
+                f"{j['temp']:.1f}" if sim else '—',
+                f"{100*axis['curr']/rated:.0f} %" if sim else '—'])
+            self._fill_row(self.mech_table,i,[name,('Плечо','Предплечье','Ход Z','Инструмент')[i],
+                f"{j.get('travel',0):.1f}{unit}",f'{rated:.3f}',f'{kt:.4f}'])
+            list(self.mech_to_labels.values())[i].setText(('Проверить люфт','Проверить шум','Осмотреть винт','Проверить крепление')[i]+' · '+pos)
+        def show(labels,values):
+            for lab,value in zip(labels.values(),values):
+                lab.setText(value if sim else 'Нет канала I/O')
+        show(self.pw_labels,[f'{r.bus_voltage:.1f} В','230 В · сценарий',f'{r.battery:.0f} %',
+                             'Без термодатчика','Без датчика'])
+        show(self.bk_labels,['Отпущен' if active else 'Зажат']*3+
+             ['Не моделируется','Не моделируется','Сброшен' if r.r1c4_estop else 'Нажат'])
+        show(self.pn_labels,['6.0 бар','5.5 бар' if gripped else '0 бар',
+                             f'−{r.vacuum*10:.1f} кПа' if gripped else '0 кПа',
+                             'Не используется','Без расходомера'])
+        show(self.vl_labels,['Вкл' if state else 'Выкл' for state in
+                             (gripped,active and not gripped,gripped,False)])

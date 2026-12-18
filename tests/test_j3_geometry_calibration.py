@@ -84,9 +84,12 @@ def test_j2_and_j3_pivots_are_aligned_to_stl_derived_chain():
 def test_generated_physics_is_stiff_and_substepped():
     source = PRIL.read_text(encoding="utf-8")
     assert 'timestep="0.001"' in source
-    assert 'PHYSICS_SUBSTEPS = 10' in source
+    # 20 ms Qt tick must advance exactly 20 ms in MuJoCo.
+    substeps = int(re.search(r'PHYSICS_SUBSTEPS = (\d+)', source)[1])
+    period = int(re.search(r'self.sim_timer.start\((\d+)\)', source)[1])
+    assert substeps * 0.001 == period / 1000 == 0.020
     assert 'kp="1800" dampratio="2"' in source
-    assert 'kp="3000" dampratio="2"' in source
+    assert 'name="M3" joint="J3" kp="4200" dampratio="2.5"' in source
 
 
 def test_link4_nominal_mesh_translation_is_explicit_not_only_a_pivot_change():

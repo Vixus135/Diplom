@@ -1,0 +1,132 @@
+import os
+import time
+from pathlib import Path
+import math
+import pytest
+
+os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
+from control_runtime import JointStateSnapshot
+from trajectory_rules import parse_rules, contained, check_segment
+import pril
+
+
+@pytest.fixture
+def window(tmp_path,monkeypatch):
+    app=pril.QApplication.instance() or pril.QApplication([])
+    monkeypatch.setattr(pril.QStandardPaths,'writableLocation',lambda *_:str(tmp_path))
+    w=pril.RobotTwinApp()
+    w.sim_timer.stop()
+    w.clock_timer.stop()
+    monkeypatch.setattr(w.ros_state_worker,'start',lambda:None)
+    yield w
+    w.close()
+    app.processEvents()
+
+
+def test_concave_crossing_and_circle():
+    poly=parse_rules([dict(type='safe_zone_poly',enabled=True,
+        value='0 0; 10 0; 10 10; 6 10; 6 5; 4 5; 4 10; 0 10')])[0][1]
+    assert contained((0,0),(10,0),poly)
+    assert not contained((2,8),(8,8),poly)
+    with pytest.raises(ValueError,match='SIM-121'):
+        check_segment([('zone',((0,0),.1))],(-1,0),(1,0),45,50,0,'W2')
+    with pytest.raises(ValueError,match='SIM-120'):
+        parse_rules([dict(type='safe_zone_poly',enabled=True,value='0 0;1 1;0 1;1 0')])
+
+
+def test_load_run_and_log(window,monkeypatch):
+    w=window
+    r=w.get_current_robot()
+    f=Path(pril.__file__).with_name('Demo.pdl')
+    monkeypatch.setattr(pril.QFileDialog,'getOpenFileName',lambda *args:(str(f),''))
+    w._pdl2_load()
+    assert w.traj_tabs.currentIndex()==1 and w._hold_active
+    w.code_start.click()
+    for _ in range(10):
+        w.sim_tick()
+    assert not w._hold_active and r.joints[2]['angle']>0
+    assert w.servo_table.item(2,3).text()!='—'
+    w._pendant_hold()
+    pos=r.joints[2]['angle']
+    w.sim_tick()
+    assert pos==r.joints[2]['angle']
+    w.code_start.click()
+    for _ in range(240):
+        w.sim_tick()
+    assert w._hold_active and r.cycles_done==1
+    log=(w.log_dir/'rebel.log').read_text(encoding='utf-8')
+    for phrase in ['Demo.pdl','START','HOLD','DELAY','Завершён цикл']:
+        assert phrase in log
+
+
+def test_preflight_both_sources(window):
+    w=window
+    r=w.get_current_robot()
+    assert not w._validate_trajectory_segments()
+    assert not any(rule['type']=='zone' for rule in r.rules)
+    r.rules.append(dict(type='safe_zone_poly',enabled=True,value='-300 -500;800 -500;800 20;-300 20'))
+    assert w._validate_trajectory_segments()
+    w.mode_combo.setCurrentIndex(1)
+    w.start_btn.click()
+    assert w._hold_active
+    w.code_start.click()
+    assert w._hold_active and 'SIM-121' in w.pdl2_console.toPlainText()
+
+
+def test_ros_aliases_stale_and_interlocks(window):
+    w=window
+    r=w.get_current_robot()
+    w.runtime_mode_combo.setCurrentIndex(1)
+    assert not w.drive.isEnabled()
+    def sample(age):
+        w.ros_state_worker._latest=JointStateSnapshot(
+            ('joint_a3','joint_a1','joint_a4','joint_a2'),(.085,.5,.1,.2),
+            (.025,.1,.2,.3),(),time.time(),time.monotonic()-age)
+        w.sim_tick()
+    sample(0)
+    assert w._fresh and r.joints[2]['angle']==85
+    assert r.joints[0]['angle']==pytest.approx(math.degrees(.5))
+    assert r.r1c4_axes[2]['speed']==25
+    assert w.axis_table.item(0,3).text()=='—'
+    sample(.7)
+    assert not w._fresh and '0,5' in w._feedback
+    sample(3)
+    assert 'Нет связи' in w._feedback
+    w.runtime_mode_combo.setCurrentIndex(2)
+    w.code_start.click()
+    assert 'заблокированы' in w.pdl2_console.toPlainText() and w._hold_active
+    w.runtime_mode_combo.setCurrentIndex(0)
+    w.sim_tick()
+    assert r.joints[2]['angle']==0 and not w.drive.isChecked()
+
+
+def test_reference(window):
+    w=window
+    for term in ('ТоК','CURRENT'):
+        w.util_search_edit.setText(term)
+        assert w.util_list.currentItem().text()=='$MTR_CURR'
+        assert 'Rated current' in [w.util_list.item(i).text() for i in range(w.util_list.count())]
+    w.util_search_edit.setText('MOVE LINEAR TO')
+    w.insert_example.click()
+    assert 'MOVE LINEAR TO POS' in w.pdl2_editor.toPlainText()
+    assert len(w._compile(w.pdl2_editor.toPlainText()))==5
+
+
+def test_rule_edit_stops_running_program(window):
+    w=window
+    w.code_start.click()
+    w.sim_tick()
+    assert not w._hold_active
+    w.rules_list.item(1).setCheckState(pril.Qt.Unchecked)
+    w.sim_tick()
+    assert w._hold_active and not w._plan
+
+
+def test_speed_and_singularity(window):
+    w=window
+    r=w.get_current_robot()
+    with pytest.raises(ValueError,match='V=90'):
+        w._preflight(r,[((10.,0.,0.,0.),90,False)])
+    r.rules.append(dict(type='singularity',enabled=True))
+    with pytest.raises(ValueError,match='сингулярность'):
+        w._preflight(r,[((10.,20.,0.,0.),70,False)])

@@ -30,6 +30,7 @@ class JointStateSnapshot:
     velocities: tuple[float, ...]
     efforts: tuple[float, ...]
     stamp_s: float
+    received_s: float = 0.0
 
 
 class CommandArbiter:
@@ -81,7 +82,9 @@ class CommandArbiter:
         with self._lock:
             if self._estop:
                 raise RuntimeError("motion rejected: E-stop is active")
-            if self._mode is OperatingMode.REAL_COMMAND:
+            if self._mode is OperatingMode.SIMULATION:
+                self._require_owner(owner)
+            elif self._mode is OperatingMode.REAL_COMMAND:
                 self._require_owner(owner)
                 if not self._servo_on:
                     raise RuntimeError("motion rejected: servo is off")
@@ -120,6 +123,9 @@ class Ros2ReadOnlyWorker:
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
+        with self._lock:
+            self._latest = None
+        self.error = None
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="ros2-joint-state", daemon=True)
         self._thread.start()
@@ -132,7 +138,14 @@ class Ros2ReadOnlyWorker:
 
     def _run(self) -> None:
         try:
+            self._subscribe()
+        except Exception as exc:
+            self.error = str(exc)
+
+    def _subscribe(self) -> None:
+        try:
             import rclpy
+            from rclpy.qos import qos_profile_sensor_data
             from rclpy.executors import SingleThreadedExecutor
             from sensor_msgs.msg import JointState
         except ImportError as exc:
@@ -148,14 +161,14 @@ class Ros2ReadOnlyWorker:
             if stamp <= 0:
                 stamp = time.time()
             snapshot = JointStateSnapshot(
-                tuple(msg.name), tuple(msg.position), tuple(msg.velocity), tuple(msg.effort), stamp
+                tuple(msg.name), tuple(msg.position), tuple(msg.velocity), tuple(msg.effort), stamp, time.monotonic()
             )
             with self._lock:
                 self._latest = snapshot
             if self.on_state:
                 self.on_state(snapshot)
 
-        node.create_subscription(JointState, self.topic, callback, 10)
+        node.create_subscription(JointState, self.topic, callback, qos_profile_sensor_data)
         executor.add_node(node)
         try:
             while rclpy.ok() and not self._stop.is_set():
