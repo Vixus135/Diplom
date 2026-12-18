@@ -37,7 +37,8 @@ class ScadaSystemMixin:
         self.scada_title = self._page_title('🖥', 'SCADA — мнемосхема оборудования REBEL S6')
         top.addWidget(self.scada_title)
         top.addStretch()
-        self.scada_sync = QLabel('🟡 Источник: SIMULATION · R1C-4: NOT CONNECTED')
+        self.scada_sync = QLabel('MuJoCo · модель')
+        self.scada_sync.setWordWrap(True)
         top.addWidget(self.scada_sync)
         lay.addLayout(top)
 
@@ -46,14 +47,8 @@ class ScadaSystemMixin:
         self.alarm_strip.setSpacing(8)
         lay.addLayout(self.alarm_strip)
 
-        # === МНЕМОСХЕМА — на всю страницу (больше места) ===
-        scada_main_group = QGroupBox('Мнемосхема оборудования (R1C-4 → моторы → датчики → пневматика)')
-        smgl = QVBoxLayout(scada_main_group)
-        smgl.setContentsMargins(8, 14, 8, 8)
         self.scada_schema = self.ScadaSchemaCanvas(self)
-        self.scada_schema.setMinimumHeight(500)
-        smgl.addWidget(self.scada_schema)
-        lay.addWidget(scada_main_group, 1)
+        lay.addWidget(self.scada_schema, 1)
         return page
 
     # ---------------- СТРАНИЦА 2B: SCADA ПРИВОДЫ И ПАРАМЕТРЫ (#4) ----------------
@@ -279,9 +274,16 @@ class ScadaSystemMixin:
     def _build_alarm_strip(self, robot):
         if not hasattr(self,'alarm_summary'):
             self.alarm_summary = QLabel()
+            self.alarm_summary.setWordWrap(True)
             self.alarm_strip.addWidget(self.alarm_summary)
         if robot:
-            self.alarm_summary.setText(getattr(self,'_diag_last','') or 'Ожидание диагностики')
+            status=self._diag_last or 'Ожидание диагностики'
+            if getattr(self,'_alarm_style_key',None)!=(status,self.dark_mode):
+                self._alarm_style_key=(status,self.dark_mode)
+                self.alarm_summary.setText(status)
+                normal=status.startswith(('Модель · отклонений','ROS 2 · получены'))
+                tone='mid' if normal else 'err' if 'E-STOP' in status else 'warn'
+                self.alarm_summary.setStyleSheet('padding: 4px 10px; border-left: 3px solid '+self.colors[tone].name()+';')
 
     @staticmethod
     def _fill_row(table,row,values):
@@ -296,7 +298,14 @@ class ScadaSystemMixin:
 
     def _update_scada_tabs(self,r):
         sim=self._runtime_mode is OperatingMode.SIMULATION
-        self.scada_sync.setText('MuJoCo · расчётные значения и модель I/O' if sim else self._feedback)
+        source='Simulation   /   MuJoCo · расчётные значения' if sim else (
+            'ReadOnly' if self._runtime_mode is OperatingMode.REAL_READ_ONLY else 'LiveSync · команды заблокированы')
+        if not sim:
+            age=getattr(self,'_feedback_age',None)
+            source+=f'   /   {self.ros_state_worker.topic}   ·   {self._feedback}'
+            if age is not None:
+                source+=f'   ·   {age:.2f} с назад'
+        self.scada_sync.setText(source)
         self.servo_table.setRowCount(4)
         self.mech_table.setRowCount(4)
         active=self.drive.isChecked() and r.r1c4_estop

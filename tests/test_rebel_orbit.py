@@ -130,3 +130,42 @@ def test_speed_and_singularity(window):
     r.rules.append(dict(type='singularity',enabled=True))
     with pytest.raises(ValueError,match='сингулярность'):
         w._preflight(r,[((10.,20.,0.,0.),70,False)])
+
+
+def test_scada_inspector(window):
+    from PyQt5.QtTest import QTest
+    from scada_panel import AXES
+    panel=window.scada_schema
+    window.sim_tick()
+    assert panel.history[-1][1]==tuple(a['curr'] for a in window.get_current_robot().r1c4_axes)
+    for width in (780,1300):
+        panel.resize(width,620)
+        assert not panel.grab().isNull()
+        assert len(panel.rows)==4
+        QTest.mouseClick(panel,pril.Qt.LeftButton,pos=panel.rows[1].center().toPoint())
+        assert panel.selected==1 and AXES[panel.selected][-1]=='53255619'
+        QTest.keyClick(panel,pril.Qt.Key_Down)
+        assert panel.selected==2
+
+
+def test_scada_source_and_gap(window):
+    w=window
+    w.sim_tick()
+    w.runtime_mode_combo.setCurrentIndex(1)
+    w.sim_tick()
+    history=w.scada_schema.history
+    assert len(history)==1 and history[-1][1]==(None,)*4
+    def receive(age):
+        w.ros_state_worker._latest=JointStateSnapshot(
+            ('J1','J2','J3','J4'),(.1,.2,.08,.3),(),(),time.time(),time.monotonic()-age)
+        w.sim_tick()
+    receive(.1)
+    assert '/joint_states' in w.scada_sync.text() and history[-1][1][2]==80
+    assert w.servo_table.item(2,2).text()=='—'
+    receive(.9)
+    assert history[-1][1]==(None,)*4 and '0,5' in w.scada_sync.text()
+    receive(3)
+    assert 'Нет связи' in w.scada_sync.text()
+    w.runtime_mode_combo.setCurrentIndex(0)
+    w.sim_tick()
+    assert len(history)==1 and 'MuJoCo' in w.scada_sync.text()
