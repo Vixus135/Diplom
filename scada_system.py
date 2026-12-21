@@ -133,7 +133,7 @@ class ScadaSystemMixin:
         gl = QVBoxLayout(page)
         gl.setContentsMargins(10, 10, 10, 10)
         gl.setSpacing(8)
-        info = QLabel('Путь суммируется за сеанс по изменениям положения. Номинал относится к двигателю, нагрузка — к модели.')
+        info = QLabel('Путь суммируется только в Simulation за текущий сеанс. Номинал относится к двигателю, нагрузка — к модели.')
         info.setWordWrap(True)
         info.setStyleSheet('background-color: %s; color: %s; border-radius: 6px; padding: 6px;' % (self.colors['card2'].name(), self.colors['dim'].name()))
         gl.addWidget(info)
@@ -328,7 +328,7 @@ class ScadaSystemMixin:
                 f"{j['temp']:.1f}" if sim else '—',
                 f"{100*axis['curr']/rated:.0f} %" if sim else '—'])
             self._fill_row(self.mech_table,i,[name,('Плечо','Предплечье','Ход Z','Инструмент')[i],
-                f"{j.get('travel',0):.1f}{unit}",f'{rated:.3f}',f'{kt:.4f}'])
+                f"{j.get('travel',0):.1f}{unit}" if sim else "—",f'{rated:.3f}',f'{kt:.4f}'])
             list(self.mech_to_labels.values())[i].setText(('Проверить люфт','Проверить шум','Осмотреть винт','Проверить крепление')[i]+' · '+pos)
         def show(labels,values):
             for lab,value in zip(labels.values(),values):

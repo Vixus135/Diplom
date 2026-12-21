@@ -63,6 +63,7 @@ from logging.handlers import RotatingFileHandler
 from PyQt5.QtCore import QStandardPaths
 from control_runtime import CommandArbiter, OperatingMode, Ros2ReadOnlyWorker
 from scada_system import ScadaSystemMixin, MOTORS
+from diagnostics import build_diagnostics, update_axes
 from scada_panel import ScadaSchemaCanvas
 from trajectory_rules import DEFAULT_POLYGON, HELP, parse_rules, check_segment
 
@@ -1639,83 +1640,31 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         top = page.layout().itemAt(0).layout()
         top.itemAt(0).widget().setText('Диагностика и ТО')
         self.diag_source = top.itemAt(2).widget()
-        summary = QWidget()
-        lay = QVBoxLayout(summary)
-        self.diag_state = QLabel()
-        self.diag_state.setWordWrap(True)
-        lay.addWidget(self.diag_state)
-        self.diag_table = QTableWidget(4,6)
-        self.diag_table.setHorizontalHeaderLabels(['Ось','Задание','Факт','Ошибка','Ток, А','t, °C'])
-        self.diag_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.diag_table.verticalHeader().hide()
-        self.diag_table.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.diag_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        lay.addWidget(self.diag_table,2)
-        box = QGroupBox('План обслуживания · отметки за текущий сеанс')
-        grid = QGridLayout(box)
-        for i,title in enumerate(('J1 / J2 · люфт и шум редукторов','J3 · ход и смазка винта',
-                                  'J4 · крепление инструмента','Шкаф · вентиляция и фильтры',
-                                  'Пневматика · утечки и вакуум','Кабели · изоляция и разъёмы')):
-            check = QCheckBox(title)
-            check.toggled.connect(lambda done,t=title:self._record_check(t,done))
-            grid.addWidget(check,i//2,i%2)
-        lay.addWidget(box)
-        hint=QLabel('Ошибка = задание минус положение. Предупреждение при отклонении более 3° (J3 — 5 мм) в течение 0,5 с. Пороги модели не являются уставками контроллера.')
-        hint.setWordWrap(True)
-        lay.addWidget(hint)
-        self.scada_tabs.insertTab(0,summary,'Сводка и ТО')
-        self.scada_tabs.setCurrentIndex(0)
+        build_diagnostics(self)
         return page
 
-    def _record_check(self,title,done):
-        r = self.get_current_robot()
-        state = 'выполнено' if done else 'отметка снята'
-        self._event(f'ТО · {title} · {state}')
-        self._render_logs()
+    def _redraw_diagnostics(self):
+        r=self.get_current_robot()
+        if r and hasattr(self,'service'):
+            self._refresh_summary(r,self._runtime_mode is OperatingMode.SIMULATION,sample=False)
 
-    def _refresh_summary(self,r,sim):
-        self.diag_source.setText('MuJoCo · расчётные значения' if sim else 'ROS 2 · только обратная связь')
-        warnings=[]
-        if sim:
-            if not r.r1c4_estop:
-                warnings.append('E-STOP · проверьте причину остановки')
-            for i,j in enumerate(r.joints):
-                err=abs(j.get('target',j['angle'])-j['angle'])
-                self._delay_count[i]=self._delay_count[i]+1 if err>(5 if i==2 else 3) else 0
-                if self._delay_count[i]>=25:
-                    warnings.append(j['name']+' · отставание, снизьте GenOVR и проверьте нагрузку')
-                if j['temp']>40:
-                    warnings.append(j['name']+' · нагрев, проверьте охлаждение')
-                if j['load']>=88:
-                    warnings.append(j['name']+' · высокая нагрузка, проверьте траекторию')
-            if r.r1c4_alarms:
-                warnings.append('Пульт · '+r.r1c4_alarms[-1]['msg'])
-        elif not self._fresh:
-            warnings.append(self._feedback+' · проверьте /joint_states и ROS_DOMAIN_ID')
+    def _refresh_summary(self,r,sim,sample=True):
+        self.diag_source.setText('Simulation   /   MuJoCo · расчётные значения' if sim else 'ROS 2   /   только обратная связь')
+        warnings=update_axes(self,r,sim,sample)
         status=' | '.join(warnings) or ('Модель · отклонений не обнаружено' if sim else 'ROS 2 · получены положения четырёх осей')
-        if status!=self._diag_last:
+        if sample and status!=self._diag_last:
             self._diag_last=status
             self._event(status,'WARN' if warnings else 'INFO')
         self.diag_state.setText(status)
-        self.diag_state.setStyleSheet('font-weight:bold;color:'+self.colors['warn' if warnings else 'ok'].name())
+        tone='err' if sim and not r.r1c4_estop else 'warn' if warnings else 'ok' if sim else 'accent'
+        style='font-weight:bold; padding:12px; border-left:4px solid %s; background:%s' % (self.colors[tone].name(),self.colors['card2'].name())
+        if self.diag_state.styleSheet()!=style:
+            self.diag_state.setStyleSheet(style)
         values=[self.energy_monitor_labels[k].text() if sim else 'Нет измерения' for k in ('power','total')]
         values.extend(['  '.join(f'{key.upper()} {v:.1f}' for key,v in r.tcp.items()) if sim or self._fresh else 'Нет данных',
                        'Simulation · MuJoCo' if sim else self._feedback])
         for card,value in zip(self.card_values,values):
             card.setText(value)
-        for i,j in enumerate(r.joints):
-            unit = ' мм' if i==2 else '°'
-            pos = j['angle']
-            cmd = j.get('target',pos)
-            err = f'{cmd-pos:+.2f}'+unit if sim else '—'
-            values = [j['name'],f'{cmd:.2f}'+unit if sim else '—',f'{pos:.2f}'+unit,
-                      err, f"{r.r1c4_axes[i]['curr']:.2f}" if sim else '—',
-                      f"{j['temp']:.1f}" if sim else '—']
-            self.fe_labels[j['name']].setText(err)
-            for k,val in enumerate(values):
-                item = QTableWidgetItem(val)
-                item.setTextAlignment(Qt.AlignCenter)
-                self.diag_table.setItem(i,k,item)
 
     def _page_overview(self):
         page = QWidget()
@@ -3060,6 +3009,7 @@ END Demo"""
             )
             self.drive.setChecked(False)
         self._apply_runtime_interlock()
+        self.service.set_source(idx==0)
         self.st_sync.setText(('MuJoCo · симуляция','ROS 2 · чтение','Live Sync · заблокирован')[idx])
 
     def _apply_runtime_interlock(self):
@@ -3408,6 +3358,8 @@ END Demo"""
             if canvas is not None:
                 canvas.colors = c
                 canvas.update()
+        self.service.reload()
+        self._redraw_diagnostics()
         self.refresh_all()
 
     def toggle_theme(self):
@@ -3695,9 +3647,6 @@ END Demo"""
         self._refresh_summary(r,not (live_sync or real_read_only))
         if simulation:
             r.uptime_h += .02/3600
-        elif not self._fresh:
-            for i in range(4):
-                self.diag_table.item(i,2).setText('—')
         for key,label in self.stat_vals.items():
             value = getattr(r,key)
             label.setText(f'{value:.2f} с' if key=='cycle_time_avg' else

@@ -195,3 +195,67 @@ def test_scada_overview_links(window):
     w.runtime_mode_combo.setCurrentIndex(1)
     w.sim_tick()
     assert not w._fresh and not panel.grab().isNull()
+
+
+def test_service_plan_persistence_and_separation(window,monkeypatch,tmp_path):
+    from diagnostics import ServicePage, QDate
+    w=window
+    page=w.service
+    page.plan.selectRow(0)
+    assert page.due.date()==QDate.currentDate().addMonths(16)
+    page.save.click()
+    assert len(page.records)==1
+    page.plan.selectRow(2)
+    page.result.setCurrentIndex(1)
+    page.save.click()
+    assert len(page.records)==1
+    page.note.setText('Проверить винт')
+    page.save.click()
+    page.result.setCurrentIndex(2)
+    page.due.setDate(QDate.currentDate().addDays(3))
+    page.save.click()
+    assert len(page.records)==3
+    assert page.plan.item(2,4).text()=='Замечание'
+    restored=ServicePage(w)
+    assert restored.records==page.records
+    w.runtime_mode_combo.setCurrentIndex(1)
+    assert not page.records and not page.history.rowCount()
+    w.runtime_mode_combo.setCurrentIndex(0)
+    assert len(page.records)==3
+    output=tmp_path/'report.csv'
+    monkeypatch.setattr(pril.QFileDialog,'getSaveFileName',lambda *args:(str(output),''))
+    page.export.click()
+    assert 'Проверить винт' in output.read_text(encoding='utf-8-sig')
+
+
+def test_diagnostic_threshold_and_hold(window):
+    w=window
+    r=w.get_current_robot()
+    w._hold_active=False
+    w.drive.setChecked(True)
+    w.diag_table.selectRow(2)
+    j=r.joints[2]
+    j['target']=j['angle']+6
+    for _ in range(24):
+        w._refresh_summary(r,True)
+    assert 'Отставание' not in w.diag_state.text()
+    w._refresh_summary(r,True)
+    assert 'J3 · Отставание' in w.diag_state.text()
+    assert 'GenOVR' in w.axis_action.text()
+    w._hold_active=True
+    w._refresh_summary(r,True)
+    assert 'Отставание' not in w.diag_state.text()
+    j.update(temp=42,load=95)
+    w._refresh_summary(r,True)
+    assert 'Нагрев' in w.axis_action.text() and 'Нагрузка' in w.axis_action.text()
+    w.runtime_mode_combo.setCurrentIndex(1)
+    w.sim_tick()
+    assert w.mech_table.item(2,2).text()=='—'
+    assert w.diag_table.item(2,2).text()=='—' and 'Нагрев' not in w.diag_state.text()
+
+
+def test_service_overdue():
+    from diagnostics import service_state
+    rows=[('2025-01-03','Запланировано','2025-01-05')]
+    assert service_state(rows,'2025-01-05')[2]=='Сегодня'
+    assert service_state(rows,'2025-01-06')[2]=='Просрочено'
