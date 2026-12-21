@@ -9,6 +9,7 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushBut
     QTableWidget, QHeaderView, QGroupBox, QProgressBar, QAbstractItemView,
     QComboBox, QLineEdit, QDateEdit, QFileDialog, QMessageBox)
 from control_runtime import OperatingMode
+from scada_system import MOTORS
 
 TASKS = (
     ('E110', 'Шкаф R1C-4', 'Очистка вентилятора',
@@ -256,7 +257,20 @@ def build_diagnostics(app):
         t.setCellWidget(i,6,wrap)
         app.diag_bars.append(bar)
     t.selectRow(0)
-    t.currentCellChanged.connect(lambda *_: app._redraw_diagnostics())
+    def select_axis(i,*_):
+        if i<0:
+            return
+        app.trend_axis=i
+        for combo in app.trend_selectors:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(i)
+            combo.blockSignals(False)
+        for chart in app.trends:
+            chart.update()
+        app._redraw_diagnostics()
+    t.currentCellChanged.connect(select_axis)
+    for source in (app.mech_table,app.servo_table):
+        source.cellClicked.connect(lambda i,_: t.selectRow(i))
     box=QGroupBox('Разбор выбранной оси')
     sub=QVBoxLayout(box)
     app.axis_report=label()
@@ -269,10 +283,12 @@ def build_diagnostics(app):
         metrics.addWidget(value,1)
         app.metrics.append(value)
     sub.addLayout(metrics)
+    app.axis_details=label()
+    sub.addWidget(app.axis_details)
     app.axis_action=label()
     sub.addWidget(app.axis_action)
     row=QHBoxLayout()
-    passport=QPushButton('Паспорт и график  →')
+    passport=QPushButton('Паспорт SCADA  →')
     task=QPushButton('Открыть работу в плане ТО  →')
     row.addWidget(passport)
     row.addWidget(task)
@@ -381,6 +397,14 @@ def update_axes(app, robot, sim, sample=True):
                 if tile.styleSheet()!=style:
                     tile.setStyleSheet(style)
             app.axis_report.setText(f"{j['name']}   /   {name}      ·      {report}")
+            motor,rated,_=MOTORS[i]
+            limits=f"Диапазон {j['min']:g}…{j['max']:g}{unit}"
+            margin=f"До ближайшего предела {min(pos-j['min'],j['max']-pos):.1f}{unit}" if sim or app._fresh else 'Положение неизвестно'
+            details=[motor,limits,margin]
+            if sim:
+                details.extend([f"Скорость {axis['speed']:.1f}{unit}/с",
+                                f"Ток {axis['curr']:.2f} А из {rated:.3f} А ном."])
+            app.axis_details.setText('     ·     '.join(details))
             app.axis_action.setText(action)
     app.diag_hint.setText('Разница = задание минус факт. Порог отставания превышен при отклонении более 3° (J3 — 5 мм) в течение 25 тактов. Пороги учебные.' if sim else
         'ROS 2 передаёт положения осей. Прочерк означает, что измерение недоступно. Состояние оборудования по одному положению определить нельзя.')

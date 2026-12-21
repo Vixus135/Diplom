@@ -259,3 +259,59 @@ def test_service_overdue():
     rows=[('2025-01-03','Запланировано','2025-01-05')]
     assert service_state(rows,'2025-01-05')[2]=='Сегодня'
     assert service_state(rows,'2025-01-06')[2]=='Просрочено'
+
+
+def test_overview_pendant(window):
+    w=window
+    r=w.get_current_robot()
+    assert len(w.card_values)==3
+    assert w.ov_start.isHidden() and w.ov_hold.isHidden()
+    r.joints[2]['target']=2.25
+    w.ov_steps['J3','+'].click()
+    assert r.joints[2]['target']==3.25
+    w.ov_drive.click()
+    assert not w.drive.isChecked() and not w.ov_jog.isEnabled()
+    w.ov_mode.setCurrentIndex(1)
+    assert w.mode_combo.currentIndex()==1 and w.ov_jog.isHidden()
+    w.ov_drive.click()
+    assert w._hold_active and w.ov_start.isEnabled()
+    w.ov_start.click()
+    assert not w._hold_active and w.ov_hold.isEnabled()
+    w.ov_hold.click()
+    assert w._hold_active
+    w.mode_combo.setCurrentIndex(2)
+    assert w.ov_mode.currentIndex()==2 and w.ov_start.isEnabled()
+    w._pendant_estop()
+    assert not w.ov_drive.isEnabled() and not w.ov_start.isEnabled()
+    for idx in (1,2):
+        w.runtime_mode_combo.setCurrentIndex(idx)
+        assert w.ov_controls.isHidden() and not w.drive.isEnabled()
+
+
+def test_subsystem_trends(window):
+    w=window
+    w.sim_tick()
+    assert len(w.trends)==8
+    for i,plot in enumerate(w.trends):
+        assert w.scada_tabs.widget(2+i//2).isAncestorOf(plot)
+        assert not plot.grab().isNull()
+    w.trend_selectors[1].setCurrentIndex(2)
+    assert w.diag_table.currentRow()==2 and w.trend_axis==2
+    assert all(c.currentIndex()==2 for c in w.trend_selectors)
+    assert 'предела' in w.axis_details.text()
+    def last(kind,index):
+        return w.samples.series(kind,2,index,time.monotonic())[-1][1]
+    assert last('air',0)==5.5
+    assert last('encoder',0)==w.get_current_robot().joints[2]['angle']
+    w.runtime_mode_combo.setCurrentIndex(1)
+    assert not w.samples.frames
+    def receive(age):
+        w.ros_state_worker._latest=JointStateSnapshot(
+            ('J1','J2','J3','J4'),(.1,.2,.08,.3),(.1,.2,.02,.1),(),time.time(),time.monotonic()-age)
+        w.sim_tick()
+    receive(0)
+    assert last('mechanics',0)==20 and last('encoder',0)==80
+    assert all(last(kind,index) is None for kind,index in (
+        ('servo',0),('servo',1),('air',0),('air',1),('mechanics',1),('encoder',1)))
+    receive(2.5)
+    assert last('encoder',0) is None

@@ -647,6 +647,15 @@ class Robot3DView(gl.GLViewWidget if _3D_AVAILABLE else QWidget):
         axes.setSize(0.3, 0.3, 0.3)
         self.addItem(axes)
 
+    def resizeEvent(self, event):
+        # GLViewWidget uses horizontal FOV. Keep the vertical framing on shallow views.
+        if _3D_AVAILABLE and hasattr(self,'opts'):
+            size=event.size()
+            factor=max(1.,size.width()/max(1,size.height())*.66)
+            self.opts['distance']*=factor/getattr(self,'_aspect_factor',1.)
+            self._aspect_factor=factor
+        super().resizeEvent(event)
+
     def mousePressEvent(self, event):
         """ПКМ + перетаскивание панорамирует сцену, как в RoboDK."""
         if _3D_AVAILABLE and event.button() == Qt.RightButton:
@@ -1661,8 +1670,8 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         if self.diag_state.styleSheet()!=style:
             self.diag_state.setStyleSheet(style)
         values=[self.energy_monitor_labels[k].text() if sim else 'Нет измерения' for k in ('power','total')]
-        values.extend(['  '.join(f'{key.upper()} {v:.1f}' for key,v in r.tcp.items()) if sim or self._fresh else 'Нет данных',
-                       'Simulation · MuJoCo' if sim else self._feedback])
+        values.append('   '.join(f'{key.upper()} {v:.1f}' for key,v in r.tcp.items())
+                      if sim or self._fresh else 'Нет данных')
         for card,value in zip(self.card_values,values):
             card.setText(value)
 
@@ -1708,18 +1717,61 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         side.setContentsMargins(0,0,0,0)
         side.addWidget(self.joint_table)
         self.cards = QWidget()
-        grid = QGridLayout(self.cards)
+        grid = QHBoxLayout(self.cards)
+        grid.setContentsMargins(0,0,0,0)
         self.card_values = []
-        for i,name in enumerate(('Мощность · оценка','Энергия за сеанс','Центр инструмента · мм','Источник')):
+        for i,name in enumerate(('Мощность','Энергия за сеанс','Центр инструмента · мм')):
             group = QGroupBox(name)
             value = QLabel('—')
-            value.setStyleSheet('font-size: 15px; font-weight: bold;')
+            value.setStyleSheet('font-size: 13px; font-weight: bold; background: transparent')
             value.setAlignment(Qt.AlignCenter)
-            value.setWordWrap(True)
             QVBoxLayout(group).addWidget(value)
             self.card_values.append(value)
-            grid.addWidget(group,i//2,i%2)
+            grid.addWidget(group,(3,4,7)[i])
         side.addWidget(self.cards)
+        self.ov_controls=QGroupBox()
+        controls=QGridLayout(self.ov_controls)
+        self.ov_mode=QComboBox()
+        self.ov_mode.addItems([self.mode_combo.itemText(i) for i in range(self.mode_combo.count())])
+        self.ov_mode.currentIndexChanged.connect(self.mode_combo.setCurrentIndex)
+        self.mode_combo.currentIndexChanged.connect(self.ov_mode.setCurrentIndex)
+        controls.addWidget(self.ov_mode,0,0)
+        controls.setContentsMargins(9,15,9,8)
+        self.ov_drive=QPushButton()
+        self.ov_drive.clicked.connect(self.drive.click)
+        controls.addWidget(self.ov_drive,0,1)
+        self.ov_info=QLabel()
+        self.ov_info.setAlignment(Qt.AlignCenter)
+        self.ov_info.setStyleSheet('background:transparent;font-weight:bold')
+        controls.addWidget(self.ov_info,1,0,1,2)
+        self.ov_jog=QWidget()
+        jog=QGridLayout(self.ov_jog)
+        jog.setContentsMargins(0,0,0,0)
+        self.ov_steps={}
+        self.ov_names=[]
+        for i in range(4):
+            axis=f'J{i+1}'
+            name=QLabel(axis+(' · мм' if i==2 else ' · °'))
+            name.setAlignment(Qt.AlignCenter)
+            self.ov_names.append(name)
+            jog.addWidget(name,0,i*2,1,2)
+            for k,(sign,fn) in enumerate((('−',self._jog_decrement),('+',self._jog_increment))):
+                button=QPushButton(sign)
+                button.setAccessibleName(axis+' '+sign)
+                button.clicked.connect(lambda _,n=axis,move=fn: move(n))
+                self.ov_steps[axis,sign]=button
+                jog.addWidget(button,1,i*2+k)
+        controls.addWidget(self.ov_jog,2,0,1,2)
+        self.ov_start=QPushButton('▶  START')
+        self.ov_hold=QPushButton('Ⅱ  HOLD')
+        self.ov_start.clicked.connect(self.start_btn.click)
+        self.ov_hold.clicked.connect(self.hold_btn.click)
+        controls.addWidget(self.ov_start,2,0)
+        controls.addWidget(self.ov_hold,2,1)
+        for button in (self.ov_start,self.ov_hold,self.ov_drive,*self.ov_steps.values()):
+            button.setStyleSheet("QPushButton:disabled {color:#8291a4; background:transparent;}")
+        side.addWidget(self.ov_controls)
+        side.addStretch(1)
         self.overview_panel=panel
         self.overview_box.addWidget(panel,1)
         page.installEventFilter(self)
@@ -1730,10 +1782,53 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
             wide = obj.width() >= 1050 and obj.width() > self.screen().availableGeometry().width()*.57
             self.overview_box.setDirection(QBoxLayout.LeftToRight if wide else QBoxLayout.TopToBottom)
             self.cards.setVisible(wide)
-            self.overview_panel.setMaximumHeight(16777215 if wide else 190)
-            self.joint_table.setFixedHeight(min(310,max(180,obj.height()//3)) if wide else 190)
+            full=wide and obj.height()>=545
+            self.ov_info.setVisible(full)
+            if getattr(self,'_ov_full',None)!=full:
+                self._ov_full=full
+                jog=self.ov_jog.layout()
+                for i,name in enumerate(self.ov_names):
+                    axis=f'J{i+1}'
+                    name.setText(axis+('  ·  '+('Плечо','Предплечье','Ход Z','Инструмент')[i] if full else ''))
+                    jog.addWidget(name,i if full else 0,0 if full else 2*i,1,1 if full else 2)
+                    for k,sign in enumerate(('−','+')):
+                        button=self.ov_steps[axis,sign]
+                        button.setText(sign+(' 1 мм' if i==2 else ' 1°') if full else sign)
+                        button.setMinimumHeight(38 if full else 26)
+                        jog.addWidget(button,i if full else 1,k+1 if full else 2*i+k)
+                for btn in (self.ov_start,self.ov_hold):
+                    btn.setMinimumHeight(52 if full else 26)
+            self.overview_panel.setMaximumHeight(16777215 if wide else 295)
+            self.view_3d.setMinimumHeight(220 if wide else 130)
+            self.joint_table.setFixedHeight(min(265,max(165,obj.height()//3)) if wide else 160)
             self.overview_box.setStretch(1,1 if wide else 0)
         return super().eventFilter(obj,event)
+
+    def _sync_overview_controls(self):
+        if not hasattr(self,'ov_controls'):
+            return
+        sim=self._runtime_mode is OperatingMode.SIMULATION
+        self.ov_controls.setVisible(sim)
+        if not sim:
+            return
+        manual=self._manual_mode
+        self.ov_controls.setTitle('Пульт · Simulation')
+        self.ov_mode.setEnabled(self.mode_combo.isEnabled())
+        info='Привод выключен' if not self.drive.isChecked() else 'Привод включён'
+        if not self.drive.isEnabled():
+            info='E-STOP · сброс на основном пульте'
+        elif not manual and self._plan:
+            info+=f'    /    Шаг {self._step+1} из {len(self._plan)}'
+        self.ov_info.setText(info+f'    /    GenOVR {self.gen_ovr_slider.value()} %')
+        self.ov_drive.setText('Отключить привод' if self.drive.isChecked() else 'Включить привод')
+        self.ov_drive.setEnabled(self.drive.isEnabled())
+        self.ov_jog.setVisible(manual)
+        self.ov_jog.setEnabled(self.jog_grp.isEnabled() and self.drive.isChecked())
+        self.ov_start.setVisible(not manual)
+        self.ov_hold.setVisible(not manual)
+        ready=self.drive.isEnabled() and self.drive.isChecked()
+        self.ov_start.setEnabled(ready and self._hold_active)
+        self.ov_hold.setEnabled(ready and not self._hold_active)
 
     def _update_status_panels(self, r):
         """Обновить панели статуса без движения робота (для E-Stop режима)."""
@@ -3009,6 +3104,7 @@ END Demo"""
             )
             self.drive.setChecked(False)
         self._apply_runtime_interlock()
+        self.samples.switch(self._runtime_mode)
         self.service.set_source(idx==0)
         self.st_sync.setText(('MuJoCo · симуляция','ROS 2 · чтение','Live Sync · заблокирован')[idx])
 
@@ -3027,6 +3123,7 @@ END Demo"""
                 widget.setEnabled(simulation)
         r = self.get_current_robot()
         self.drive.setEnabled(simulation and bool(r and r.r1c4_estop))
+        self._sync_overview_controls()
 
 
     def _on_ros_joint_state(self, snapshot):
@@ -3091,7 +3188,7 @@ END Demo"""
         for j in r.joints:
             if j['name'] == name:
                 base = j.get('target', j['angle'])
-                new_val = min(j['max'], math.floor(base + 0.5) + 1.0)
+                new_val = min(j['max'], base + 1.0)
                 j['target'] = new_val
                 if not self._physics_enabled:
                     j['angle'] = new_val
@@ -3109,7 +3206,7 @@ END Demo"""
         for j in r.joints:
             if j['name'] == name:
                 base = j.get('target', j['angle'])
-                new_val = max(j['min'], math.ceil(base - 0.5) - 1.0)
+                new_val = max(j['min'], base - 1.0)
                 j['target'] = new_val
                 if not self._physics_enabled:
                     j['angle'] = new_val
@@ -3596,6 +3693,8 @@ END Demo"""
             r.status = 'Перегрузка!' if crit else r.r1c4_mode+' · '+r.r1c4_prog_status
             col = self.colors['err'] if crit else (self.colors['warn'] if warn else self.colors['ok'])
 
+        if self.ov_controls.isVisible():
+            self._sync_overview_controls()
         self.ov_status.setText(f'● {r.status}')
         self.ov_status.setStyleSheet(f'color: {col.name()}; font-weight: bold;')
         if hasattr(self, 'st_status'):

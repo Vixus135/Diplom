@@ -7,6 +7,7 @@ live snapshots.
 from __future__ import annotations
 
 from control_runtime import OperatingMode
+from subsystem_trends import Samples, add_trends
 
 # ACOPOS export, parameters 40, 57, 55 (motor code, rated A, Nm/A).
 MOTORS = (
@@ -68,6 +69,10 @@ class ScadaSystemMixin:
         lay.addLayout(top)
 
         # Вкладки параметров — на всю страницу
+        self.samples=Samples()
+        self.trends=[]
+        self.trend_selectors=[]
+        self.trend_axis=0
         self.scada_tabs = QTabWidget()
         self._build_scada_tab_servo()
         self._build_scada_tab_mech()
@@ -88,7 +93,7 @@ class ScadaSystemMixin:
         gl.setSpacing(8)
         info = QLabel('Ток модели масштабирован по номиналу ACOPOS. Усилие привода MuJoCo указано в Н·м, для J3 в Н.')
         info.setWordWrap(True)
-        info.setStyleSheet('background-color: %s; color: %s; border-radius: 6px; padding: 6px;' % (self.colors['card2'].name(), self.colors['dim'].name()))
+        info.setStyleSheet('background:transparent; padding: 6px;')
         gl.addWidget(info)
 
         # Таблица приводов J1..J4 + J5..J6 placeholder для расширения
@@ -105,6 +110,8 @@ class ScadaSystemMixin:
             hdr.setSectionResizeMode(QHeaderView.Stretch)
         except Exception:
             pass
+        self.servo_table.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.servo_table.setMinimumHeight(168)
         gl.addWidget(self.servo_table, 2)
 
         # Following Error (значения в мкм)
@@ -121,10 +128,10 @@ class ScadaSystemMixin:
             wl.setContentsMargins(6, 14, 6, 6)
             wl.addWidget(lab)
             fgl_row.addWidget(wrap)
-        fgl_row.addStretch()
+
         fgl.addLayout(fgl_row)
         gl.addWidget(fe_grp)
-        page.setLayout(gl)
+        add_trends(self,gl,'servo')
         self.scada_tabs.addTab(page, '🔌 Серводвигатели')
 
     # --- SCADA: вкладка "Редукторы и механика" ---
@@ -135,7 +142,7 @@ class ScadaSystemMixin:
         gl.setSpacing(8)
         info = QLabel('Путь суммируется только в Simulation за текущий сеанс. Номинал относится к двигателю, нагрузка — к модели.')
         info.setWordWrap(True)
-        info.setStyleSheet('background-color: %s; color: %s; border-radius: 6px; padding: 6px;' % (self.colors['card2'].name(), self.colors['dim'].name()))
+        info.setStyleSheet('background:transparent; padding: 6px;')
         gl.addWidget(info)
 
         self.mech_table = QTableWidget(0, 5)
@@ -149,6 +156,8 @@ class ScadaSystemMixin:
             self.mech_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         except Exception:
             pass
+        self.mech_table.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.mech_table.setMinimumHeight(168)
         gl.addWidget(self.mech_table, 2)
 
         # Цикл ТО
@@ -163,7 +172,7 @@ class ScadaSystemMixin:
             tol.addWidget(lab, i, 1)
             self.mech_to_labels[k] = lab
         gl.addWidget(to_grp)
-        page.setLayout(gl)
+        add_trends(self,gl,'mechanics')
         self.scada_tabs.addTab(page, '⚙️ Механика')
 
     # --- SCADA: вкладка "Энкодеры и питание" ---
@@ -174,7 +183,7 @@ class ScadaSystemMixin:
         gl.setSpacing(8)
         info = QLabel('Энкодеры показывают положения осей. Сигналы шкафа и тормозов в Simulation условные.')
         info.setWordWrap(True)
-        info.setStyleSheet('background-color: %s; color: %s; border-radius: 6px; padding: 6px;' % (self.colors['card2'].name(), self.colors['dim'].name()))
+        info.setStyleSheet('background:transparent; padding: 6px;')
         gl.addWidget(info)
 
         # Энкодеры
@@ -184,10 +193,11 @@ class ScadaSystemMixin:
         for i, n in enumerate(['J1', 'J2', 'J3', 'J4']):
             egl.addWidget(QLabel(f'Энкодер {n}'), i, 0)
             lab = QLabel('—')
-            lab.setStyleSheet('font-weight: bold; color: %s;' % self.colors['dim'].name())
+            lab.setStyleSheet('font-weight:bold; background:transparent')
             egl.addWidget(lab, i, 1)
             self.enc_labels[n] = lab
-        gl.addWidget(enc_grp)
+        blocks=QHBoxLayout()
+        blocks.addWidget(enc_grp)
 
         # Питание
         pw_grp = QGroupBox('Питание шкафа и DC Bus')
@@ -204,7 +214,7 @@ class ScadaSystemMixin:
             lab.setStyleSheet('font-weight: bold;')
             pgl.addWidget(lab, i, 1)
             self.pw_labels[k] = lab
-        gl.addWidget(pw_grp)
+        blocks.addWidget(pw_grp)
 
         # Тормоза и реле безопасности
         bk_grp = QGroupBox('Тормоза и реле безопасности')
@@ -216,11 +226,12 @@ class ScadaSystemMixin:
         for i, (k, val) in enumerate(items):
             bkl.addWidget(QLabel(k), i, 0)
             lab = QLabel('—')
-            lab.setStyleSheet('font-weight: bold; color: %s;' % self.colors['dim'].name())
+            lab.setStyleSheet('font-weight:bold; background:transparent')
             bkl.addWidget(lab, i, 1)
             self.bk_labels[k] = lab
-        gl.addWidget(bk_grp)
-        page.setLayout(gl)
+        blocks.addWidget(bk_grp)
+        gl.addLayout(blocks)
+        add_trends(self,gl,'encoder')
         self.scada_tabs.addTab(page, '⚡ Энкодеры и питание')
 
     # --- SCADA: вкладка "Пневматика" ---
@@ -231,7 +242,7 @@ class ScadaSystemMixin:
         gl.setSpacing(8)
         info = QLabel('Пневматика в Simulation — учебный сценарий с захватом. В ROS данные I/O не поступают.')
         info.setWordWrap(True)
-        info.setStyleSheet('background-color: %s; color: %s; border-radius: 6px; padding: 6px;' % (self.colors['card2'].name(), self.colors['dim'].name()))
+        info.setStyleSheet('background:transparent; padding: 6px;')
         gl.addWidget(info)
 
         pn_grp = QGroupBox('Датчики давления и вакуума')
@@ -247,7 +258,8 @@ class ScadaSystemMixin:
             lab = QLabel(v); lab.setStyleSheet('font-weight: bold;')
             pnl.addWidget(lab, i, 1)
             self.pn_labels[k] = lab
-        gl.addWidget(pn_grp)
+        blocks=QHBoxLayout()
+        blocks.addWidget(pn_grp)
 
         # Клапаны
         vl_grp = QGroupBox('Электроклапаны (24VDC, время срабатывания)')
@@ -262,8 +274,9 @@ class ScadaSystemMixin:
             lab = QLabel(v); lab.setStyleSheet('font-weight: bold;')
             vll.addWidget(lab, i, 1)
             self.vl_labels[k] = lab
-        gl.addWidget(vl_grp)
-        page.setLayout(gl)
+        blocks.addWidget(vl_grp)
+        gl.addLayout(blocks)
+        add_trends(self,gl,'air')
         self.scada_tabs.addTab(page, '🌬 Пневматика')
 
     def _build_scada_side(self, robot):
@@ -313,6 +326,10 @@ class ScadaSystemMixin:
         self.mech_table.setRowCount(4)
         active=self.drive.isChecked() and r.r1c4_estop
         gripped=r.r1c4_io.get('GRIPPER_CLOSED',False) and active
+        if self.samples.append(self,r,gripped):
+            for chart in self.trends:
+                if chart.isVisible():
+                    chart.update()
         for i,(j,axis) in enumerate(zip(r.joints,r.r1c4_axes)):
             unit=' мм' if i==2 else '°'
             name=j['name']
