@@ -1,0 +1,10 @@
+{
+  "verified": false,
+  "evidence": "",
+  "axes": [
+    {"name": "joint_a1", "unit": "rad", "raw_zero": null, "si_per_count": null, "minimum_si": null, "maximum_si": null},
+    {"name": "joint_a2", "unit": "rad", "raw_zero": null, "si_per_count": null, "minimum_si": null, "maximum_si": null},
+    {"name": "joint_a3", "unit": "m", "raw_zero": null, "si_per_count": null, "minimum_si": null, "maximum_si": null},
+    {"name": "joint_a4", "unit": "rad", "raw_zero": null, "si_per_count": null, "minimum_si": null, "maximum_si": null}
+  ]
+}
