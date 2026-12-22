@@ -97,6 +97,8 @@ start-bridge = "ros2 launch rosbridge_server rosbridge_websocket_launch.xml port
 mock-driver = "python ros2/nodes/mock_driver.py"
 start-stack = "ros2 launch ros2/launch/rebel_s6_stack.launch.py"
 ros2-control-check = "python tools/check_ros2_control_files.py"
+ros2-mock-telemetry = "python tools/ros2_joint_state_smoke_test.py"
+ros2-state-test = "python -m unittest discover -s tests -p test_joint_state_contract.py"
 topics = "ros2 topic list"
 nodes = "ros2 node list"
 

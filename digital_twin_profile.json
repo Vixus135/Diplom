@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "robot": "COMAU Rebel S6-0.75",
+  "robot_type": "SCARA",
+  "units": {
+    "revolute_position": "rad in ROS 2, degree in UI",
+    "prismatic_position": "m in ROS 2, mm in UI",
+    "effort": "ROS 2 JointState effort; physical unit depends on driver",
+    "velocity": "rad/s for revolute, m/s for prismatic"
+  },
+  "joint_limits_ui": {
+    "J1": [-132.0, 132.0],
+    "J2": [-150.0, 150.0],
+    "J3": [-50.0, 150.0],
+    "J4": [-2700.0, 2700.0]
+  },
+  "calibration": {
+    "joints": {
+      "J1": {"zero_ui": 0.0, "scale": 1.0},
+      "J2": {"zero_ui": 0.0, "scale": 1.0},
+      "J3": {"zero_ui": 0.0, "scale": 1.0},
+      "J4": {"zero_ui": 0.0, "scale": 1.0}
+    },
+    "j3_visual_offset_m": -0.12,
+    "j2_pivot_x_m": 0.471,
+    "source": "project calibration; verify against robot before use"
+  },
+  "energy_model": {
+    "dc_bus_voltage_v": 47.8,
+    "auxiliary_power_w": 36.0,
+    "drive_efficiency": 0.82,
+    "copper_loss_coefficient": 2.0,
+    "telemetry_required_for_live_energy": ["/joint_states", "effort or drive diagnostics", "dc bus voltage"],
+    "unknown_live_channels": ["motor current", "winding temperature", "dc bus ripple", "regeneration path"]
+  },
+  "ros2": {
+    "joint_state_topic": "/joint_states",
+    "diagnostics_topic": "/diagnostics",
+    "last_sync": null,
+    "last_joint_names": [],
+    "last_stamp_s": null
+  }
+}

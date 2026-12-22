@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import math
+import os
 import threading
 import time
 from typing import Callable, Iterable, Optional, Sequence
@@ -31,6 +33,58 @@ class JointStateSnapshot:
     efforts: tuple[float, ...]
     stamp_s: float
     received_s: float = 0.0
+
+
+JOINT_NAMES = ("J1", "J2", "J3", "J4")
+REAL_STATE_TOPIC = "/joint_states"
+MOCK_STATE_TOPIC = "/comau/mock_joint_states"
+
+
+def state_topic_from_environment() -> str:
+    """Mock telemetry is opt-in and never shares the physical topic."""
+    return MOCK_STATE_TOPIC if os.environ.get("COMAU_MOCK_TELEMETRY") == "1" else REAL_STATE_TOPIC
+
+
+def normalize_joint_state(names, positions, velocities=(), efforts=(), *,
+                          stamp_s: float, received_s: float) -> JointStateSnapshot:
+    """Validate a four-axis ROS JointState and normalize its order, not its units.
+
+    Empty velocity/effort arrays mean unavailable, never measured zero.
+    Positions and velocities stay in SI (rad, m, rad/s, m/s).
+    """
+    aliases = {alias: name for i, name in enumerate(JOINT_NAMES, 1)
+               for alias in (name.lower(), f"joint_a{i}", f"joint{i}")}
+    raw_names = tuple(names)
+    if not raw_names or any(not isinstance(n, str) or not n for n in raw_names):
+        raise ValueError("invalid joint names")
+    if len(set(raw_names)) != len(raw_names):
+        raise ValueError("duplicate joint name")
+    size = len(raw_names)
+    def values(field, label, required=False):
+        result = tuple(float(v) for v in field)
+        if len(result) != size and (required or result):
+            raise ValueError(f"{label} length does not match joint names")
+        if not all(math.isfinite(v) for v in result):
+            raise ValueError(f"non-finite {label}")
+        return result
+    pos = values(positions, "position", True)
+    vel = values(velocities, "velocity")
+    eff = values(efforts, "effort")
+    indices = {}
+    for i, name in enumerate(raw_names):
+        canonical = aliases.get(name.lower())
+        if canonical is not None:
+            if canonical in indices:
+                raise ValueError(f"duplicate alias for {canonical}")
+            indices[canonical] = i
+    if set(indices) != set(JOINT_NAMES):
+        raise ValueError("incomplete J1…J4")
+    if not math.isfinite(stamp_s) or stamp_s < 0 or not math.isfinite(received_s) or received_s < 0:
+        raise ValueError("invalid telemetry timestamp")
+    def ordered(seq):
+        return tuple(seq[indices[n]] for n in JOINT_NAMES) if seq else ()
+    return JointStateSnapshot(JOINT_NAMES, ordered(pos), ordered(vel), ordered(eff),
+                              stamp_s, received_s)
 
 
 class CommandArbiter:
@@ -114,6 +168,7 @@ class Ros2ReadOnlyWorker:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self.error: Optional[str] = None
+        self.sample_error: Optional[str] = None
 
     @property
     def latest(self) -> Optional[JointStateSnapshot]:
@@ -126,6 +181,7 @@ class Ros2ReadOnlyWorker:
         with self._lock:
             self._latest = None
         self.error = None
+        self.sample_error = None
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="ros2-joint-state", daemon=True)
         self._thread.start()
@@ -134,7 +190,8 @@ class Ros2ReadOnlyWorker:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout_s)
-        self._thread = None
+        if self._thread and not self._thread.is_alive():
+            self._thread = None
 
     def _run(self) -> None:
         try:
@@ -158,12 +215,18 @@ class Ros2ReadOnlyWorker:
 
         def callback(msg: JointState) -> None:
             stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-            if stamp <= 0:
-                stamp = time.time()
-            snapshot = JointStateSnapshot(
-                tuple(msg.name), tuple(msg.position), tuple(msg.velocity), tuple(msg.effort), stamp, time.monotonic()
-            )
+            try:
+                snapshot = normalize_joint_state(
+                    msg.name, msg.position, msg.velocity, msg.effort,
+                    stamp_s=stamp, received_s=time.monotonic()
+                )
+            except (TypeError, ValueError, OverflowError) as exc:
+                with self._lock:
+                    self._latest = None
+                    self.sample_error = str(exc)
+                return
             with self._lock:
+                self.sample_error = None
                 self._latest = snapshot
             if self.on_state:
                 self.on_state(snapshot)
