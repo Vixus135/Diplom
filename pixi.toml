@@ -66,7 +66,6 @@ mujoco = ">=3.17.0,<4"
 
 [feature.dev.dependencies]
 colcon-common-extensions = "*"
-pytest = "*"
 ros-humble-rqt = "*"
 ros-humble-rviz2 = "*"
 ros-humble-ros2bag = "*"
@@ -98,8 +97,8 @@ start-bridge = "ros2 launch rosbridge_server rosbridge_websocket_launch.xml port
 mock-driver = "python ros2/nodes/mock_driver.py"
 start-stack = "ros2 launch ros2/launch/rebel_s6_stack.launch.py"
 ros2-control-check = "python tools/check_ros2_control_files.py"
-topics = "python -c \"from ros2cli.cli import main; main()\" topic list"
-nodes = "python -c \"from ros2cli.cli import main; main()\" node list"
+topics = "ros2 topic list"
+nodes = "ros2 node list"
 
 # === Утилиты ===
 init-db = "python -c \"import sqlite3; c=sqlite3.connect('events.db'); c.executescript(open('sql/schema.sql').read()); c.executescript(open('sql/seed_categories.sql').read()); c.close(); print('DB initialized')\""

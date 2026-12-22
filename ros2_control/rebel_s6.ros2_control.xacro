@@ -13,7 +13,7 @@
         <param name="calculate_dynamics">true</param>
       </hardware>
 
-      <joint name="J1">
+      <joint name="joint_a1">
         <command_interface name="position">
           <param name="min">-2.303835</param>
           <param name="max">2.303835</param>
@@ -22,7 +22,7 @@
         <state_interface name="velocity"/>
         <state_interface name="effort"/>
       </joint>
-      <joint name="J2">
+      <joint name="joint_a2">
         <command_interface name="position">
           <param name="min">-2.617994</param>
           <param name="max">2.617994</param>
@@ -31,7 +31,7 @@
         <state_interface name="velocity"/>
         <state_interface name="effort"/>
       </joint>
-      <joint name="J3">
+      <joint name="joint_a3">
         <command_interface name="position">
           <param name="min">-0.050</param>
           <param name="max">0.150</param>
@@ -40,7 +40,7 @@
         <state_interface name="velocity"/>
         <state_interface name="effort"/>
       </joint>
-      <joint name="J4">
+      <joint name="joint_a4">
         <command_interface name="position">
           <param name="min">-47.123890</param>
           <param name="max">47.123890</param>

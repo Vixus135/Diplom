@@ -1,0 +1,75 @@
+--$PROP_TITLE:$
+--$PROP_HELP:$
+--$PROP_AUTHOR:PU$
+--$PROP_HOST:R1C_3201383$
+PROGRAM speed2 PROG_ARM = 1
+
+CONST
+    start_j1 = 90.0      
+    end_j1 = -90.0       
+    fixed_j2 = -140.0    
+    tot_cycle = 5
+    max_samples = 2000   
+   
+
+VAR
+    cycle_count : INTEGER 
+    sample_count : INTEGER
+    log : INTEGER
+    target_pos : JOINTPOS
+    current_joints : JOINTPOS
+    current_angle, current_curr : REAL
+    target_j1 : REAL
+    prev_angle : REAL
+
+BEGIN
+    $CNFG_CARE := FALSE
+    FOR cycle_count := 1 TO tot_cycle DO
+        
+        IF cycle_count = 1 THEN
+            OPEN FILE log ('C:\\Users\\ASUS Vivobook Flip S\\Desktop\\диплом\\download\\Diplom\\for progs\\ax_log_joints.txt', 'w')
+            WRITE log ('Cycle, Time, J1, Curr', NL)
+        ELSE
+            OPEN FILE log ('C:\\Users\\ASUS Vivobook Flip S\\Desktop\\диплом\\download\\Diplom\\for progs\\ax_log_joints.txt', 'WA')
+        ENDIF
+
+        MOVE JOINT TO {start_j1, fixed_j2} 
+        DELAY(500)
+
+        sample_count := 0
+        prev_angle := 999.0 
+        target_pos := ARM_JNTP(1)
+        target_pos[1] := end_j1
+        target_pos[2] := fixed_j2
+        MOVE JOINT TO target_pos ADVANCE
+
+        WHILE sample_count < max_samples DO
+            
+            current_joints := ARM_JNTP(1)
+            current_angle := current_joints[1]
+            current_curr := $CRNT_DATA[1].MTR_CURR[1]
+
+            IF current_angle <> prev_angle THEN
+                sample_count := sample_count + 1
+                prev_angle := current_angle
+                
+                WRITE log (cycle_count, ', ', sample_count, ', ', current_angle, ', ', current_curr, NL)
+            ENDIF
+            
+            IF current_angle <= end_j1 + 0.1 THEN
+                GOTO next_cycle 
+            ENDIF
+        ENDWHILE
+
+next_cycle:: 
+        DELAY(500)
+        CLOSE FILE log
+        MOVE JOINT TO {start_j1, fixed_j2} 
+  
+        
+    ENDFOR
+END speed2 
+            
+
+
+

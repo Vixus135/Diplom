@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 XACRO = ROOT / "ros2_control" / "rebel_s6.ros2_control.xacro"
 CONTROLLERS = ROOT / "ros2_control" / "rebel_s6_controllers.yaml"
-EXPECTED_JOINTS = ["J1", "J2", "J3", "J4"]
+EXPECTED_JOINTS = ["joint_a1", "joint_a2", "joint_a3", "joint_a4"]
 
 
 def main() -> int:
