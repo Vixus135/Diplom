@@ -79,6 +79,7 @@ from PyQt5.QtCore import QStandardPaths
 from control_runtime import CommandArbiter, OperatingMode, Ros2ReadOnlyWorker
 from scada_system import ScadaSystemMixin, MOTORS
 from graph_export import save_png
+from pdl_runtime import Plan, Machine, WAIT
 from diagnostics import build_diagnostics, update_axes
 from scada_panel import ScadaSchemaCanvas
 from trajectory_rules import DEFAULT_POLYGON, HELP, parse_rules, check_segment
@@ -1492,6 +1493,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
             raise RuntimeError('Для запуска необходимы MuJoCo и STL в public/models/rebel_s6/meshes')
         self._physics_enabled = True
         self._plan = []
+        self._vm=None
         # SCADA mixin is kept in a separate module; pass the host-owned canvas
         # class explicitly to avoid a circular import back into this file.
         self.ScadaSchemaCanvas = ScadaSchemaCanvas
@@ -1509,6 +1511,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         self._fresh = False
         self._delay_count = [0]*4
         self._diag_last = ''
+        self.pdl_folder=None
         self._init_log()
         self.PDL2_UTILITIES = json.loads(Path(__file__).with_name('pdl_library.json').read_text(encoding='utf-8'))
         self._build_ui()
@@ -1845,6 +1848,8 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         info='Привод выключен' if not self.drive.isChecked() else 'Привод включён'
         if not self.drive.isEnabled():
             info='E-STOP · сброс на основном пульте'
+        elif not manual and self._plan and self._vm:
+            info+=f'    /    Строка {self._vm.line}'
         elif not manual and self._plan:
             info+=f'    /    Шаг {self._step+1} из {len(self._plan)}'
         self.ov_info.setText(info+f'   ·   GenOVR {self.gen_ovr_slider.value()} %')
@@ -2390,6 +2395,10 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         pause=QPushButton('HOLD')
         pause.clicked.connect(self._pendant_hold)
         cdl_top.addWidget(pause)
+        results=QPushButton('Файлы PDL')
+        results.setToolTip('Открыть папку последнего запуска с записью файлов')
+        results.clicked.connect(self._open_pdl_results)
+        cdl_top.addWidget(results)
         cdl_top.addStretch()
         b_run = QPushButton('▶ Проверить PDL'); b_run.clicked.connect(self._pdl2_emulate_run)
         cdl_top.addWidget(b_run)
@@ -2582,76 +2591,14 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         return (L1*math.cos(a)+L2*math.cos(a+b), L1*math.sin(a)+L2*math.sin(a+b), q[2])
 
     def _compile(self, code):
-        # Restricted interpreter. No eval, external calls or physical I/O.
-        lines = [(i, s.split('--')[0].strip().upper()) for i,s in enumerate(code.splitlines(),1)]
-        lines = [(i,s) for i,s in lines if s]
-        if not lines:
-            raise SyntaxError('Нет программы')
-        ident = r'[A-Z][A-Z0-9_]*'
-        header = re.fullmatch(r'PROGRAM\s+('+ident+')', lines[0][1])
-        if not header:
-            raise SyntaxError(f'{lines[0][0]}: ожидается PROGRAM имя')
-        if not re.fullmatch(r'END\s+'+header[1], lines[-1][1]):
-            raise SyntaxError('Ожидается END '+header[1])
-        variables, plan = {}, []
-        phase, v = 'header', 80.  # Simulation default within the project speed rule.
-        for n,s in lines[1:-1]:
-            line = f'строка {n}'
-            def number(token):
-                token = token.strip()
-                if token in variables:
-                    if variables[token][1] is None:
-                        raise ValueError(f'SIM-105 · {line}: {token} не задана')
-                    return variables[token][1]
-                if not re.fullmatch(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)',token):
-                    raise SyntaxError(f'{line}: ожидается число или объявленная переменная — {token}')
-                value = float(token)
-                if not math.isfinite(value):
-                    raise ValueError(f'SIM-106 · {line}: переполнение')
-                return value
-            if phase == 'header' and s == 'VAR':
-                phase = 'var'
-            elif phase != 'body' and s == 'BEGIN':
-                phase = 'body'
-            elif phase == 'var' and (m := re.fullmatch('('+ident+r')\s*:\s*(INTEGER|REAL)',s)):
-                if m[1] in variables:
-                    raise SyntaxError(f'{line}: повторное объявление')
-                variables[m[1]] = (m[2],None)
-            elif phase != 'body':
-                raise SyntaxError(f'{line}: ожидается BEGIN или описание переменной')
-            elif m := re.fullmatch(r'(\$PROG_SPD_OVR|'+ident+r')\s*:=\s*(.+)',s):
-                val = number(m[2])
-                if m[1] == '$PROG_SPD_OVR':
-                    if not 1 <= val <= 100 or not val.is_integer():
-                        raise ValueError(f'SIM-103 · {line}: скорость вне 1…100 %')
-                    v = val
-                elif m[1] in variables:
-                    kind = variables[m[1]][0]
-                    if kind == 'INTEGER' and not val.is_integer():
-                        raise SyntaxError(f'{line}: требуется целое число')
-                    variables[m[1]] = (kind,val)
-                else:
-                    raise SyntaxError(f'{line}: неизвестная переменная {m[1]}')
-            elif m := re.fullmatch(r'MOVE\s+(?:JOINT\s+)?TO\s*\{([^{}]+)\}',s):
-                plan.append((self._checked([number(t) for t in m[1].split(',')],line),v,False))
-            elif m := re.fullmatch(r"MOVE\s+(LINEAR\s+)?TO\s+POS\s*\(([^()]+)\)",s):
-                parts = [t.strip() for t in m[2].split(',')]
-                if len(parts)!=7 or parts[-1] != "''":
-                    raise SyntaxError(f"{line}: поддерживается POS(x,y,z,0,0,0,'')")
-                vals = list(map(number,parts[:6]))
-                if any(vals[3:]):
-                    raise ValueError(f'SIM-107 · {line}: ориентация POS не поддерживается, используйте список осей')
-                plan.append((self._cart(vals[:3],line),v,bool(m[1])))
-            elif m := re.fullmatch(r'DELAY\s+(.+)',s):
-                ms = number(m[1])
-                if not ms.is_integer() or not 0 <= ms <= 2147483647:
-                    raise ValueError(f'SIM-108 · {line}: неверная задержка в мс')
-                plan.append((None,ms/1000,False))
-            else:
-                raise SyntaxError(f'{line}: ошибка или неподдерживаемая инструкция — {s}')
-        if phase != 'body' or not any(p[0] for p in plan):
-            raise SyntaxError('Требуются BEGIN и хотя бы одна команда MOVE')
-        return plan
+        return Plan(code,self)
+
+    def _open_pdl_results(self):
+        from PyQt5.QtCore import QUrl
+        from PyQt5.QtGui import QDesktopServices
+        folder=self.pdl_folder or self.log_dir
+        if not folder or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            self.statusBar().showMessage('Не удалось открыть папку результатов PDL')
 
     def _pdl2_template(self):
         return """PROGRAM Demo
@@ -2671,6 +2618,8 @@ END Demo"""
             plan = self._compile(self.pdl2_editor.toPlainText())
             self._preflight(self.get_current_robot(),plan)
             msg=f'Проверено команд: {len(plan)}. Для запуска нажмите START · PDL.'
+            if plan.program.dynamic:
+                msg+=' Предпросмотр по конечным позам. Фактические ветви проверяются при выполнении. Файлы сохраняются в папку запуска.'
         except SyntaxError as exc:
             msg = 'Синтаксис PDL-2 · '+str(exc)
         except ValueError as exc:
@@ -2706,6 +2655,7 @@ END Demo"""
             return
         self._freeze(r)
         self._plan = []
+        self._vm=None
         self._manual_mode = idx==0
         self._traj_mode = idx!=0
         self._hold_active = not (self._manual_mode and r.r1c4_estop and self.drive.isChecked())
@@ -2770,6 +2720,7 @@ END Demo"""
                 except ValueError as exc:
                     self._alarm(str(exc))
                     return
+                self._vm=Machine(plan.program,self) if isinstance(plan,Plan) and plan.program.dynamic else None
                 self._loaded,self._plan,self._step,self._fraction = source,plan,0,0.
                 self._origin = tuple(j['angle'] for j in r.joints)
                 self._settle_ticks = 0
@@ -2797,10 +2748,34 @@ END Demo"""
             self._event('Изменились правила или траектория. Требуется START','WARN')
             self.statusBar().showMessage('Программа изменена. Требуется START')
             return
-        q,v,linear = self._plan[self._step]
+        if self._vm is not None:
+            vm=self._vm
+            try:
+                action=vm.tick((j['angle'] for j in r.joints),(a['curr'] for a in r.r1c4_axes))
+                if action is None:
+                    self._finish_cycle(r)
+                    return
+                if action is not WAIT:
+                    self._preflight(r,[action])
+                    self._origin=tuple(j['angle'] for j in r.joints)
+                    self._fraction=0.
+                    self._settle_ticks=0
+                    vm.action=action
+                elif not vm.moving:
+                    return
+            except ValueError as exc:
+                self._pendant_hold()
+                self._plan=[]
+                self._vm=None
+                self._alarm(str(exc))
+                return
+            q,v,linear=vm.action
+        else:
+            q,v,linear = self._plan[self._step]
         if self._reported_step!=self._step:
             self._reported_step=self._step
-            self._event(f'{r.r1c4_mode} · шаг {self._step+1}/{len(self._plan)} · '+
+            progress=f'строка {self._vm.line}' if self._vm else f'шаг {self._step+1}/{len(self._plan)}'
+            self._event(f'{r.r1c4_mode} · {progress} · '+
                         (f'DELAY {v:g} с' if q is None else f'{"LIN" if linear else "PTP"} {q} · {v:g}%'))
         a = self._origin
         self._elapsed += .02
@@ -2825,7 +2800,7 @@ END Demo"""
                     return
             for j,value in zip(r.joints,target):
                 j['target'] = value
-        r.cycle_progress = 100*(self._step+min(1,self._fraction))/len(self._plan)
+        r.cycle_progress = min(100.,100*(self._step+min(1,self._fraction))/len(self._plan))
         if self._fraction < 1:
             return
         if q is not None:
@@ -2840,15 +2815,22 @@ END Demo"""
             self._origin = q
         self._step += 1
         self._fraction = 0.
-        if self._step == len(self._plan):
-            r.cycles_done += 1
-            r.cycle_time_avg += (self._elapsed-r.cycle_time_avg)/r.cycles_done
-            self._event(f'Завершён цикл {r.cycles_done} за {self._elapsed:.2f} с')
-            self._on_mode_changed(self.mode_combo.currentIndex())
-            self.statusBar().showMessage('Цикл завершён. Повтор по START')
+        if self._vm is not None:
+            self._vm.moving=False
+            if self.single_step.isChecked():
+                self._pendant_hold()
+        elif self._step == len(self._plan):
+            self._finish_cycle(r)
         elif self.single_step.isChecked():
             self._pendant_hold()
 
+    def _finish_cycle(self,r):
+        r.cycles_done += 1
+        r.cycle_progress=100.
+        r.cycle_time_avg += (self._elapsed-r.cycle_time_avg)/r.cycles_done
+        self._event(f'Завершён цикл {r.cycles_done} за {self._elapsed:.2f} с')
+        self._on_mode_changed(self.mode_combo.currentIndex())
+        self.statusBar().showMessage('Цикл завершён. Повтор по START')
 
     def _pdl2_save(self):
         path, _ = QFileDialog.getSaveFileName(self, 'Сохранить PDL2 программу',
