@@ -7,6 +7,7 @@ live snapshots.
 from __future__ import annotations
 
 from control_runtime import OperatingMode
+from graph_export import save_png
 from subsystem_trends import Samples, add_trends
 
 # ACOPOS export, parameters 40, 57, 55 (motor code, rated A, Nm/A).
@@ -39,6 +40,10 @@ class ScadaSystemMixin:
         top.addWidget(self.scada_title)
         self.scada_switch = QPushButton("Паспорта осей  →")
         top.addWidget(self.scada_switch)
+        self.scada_save=QPushButton('Сохранить PNG')
+        self.scada_save.hide()
+        self.scada_save.clicked.connect(self._export_scada_chart)
+        top.addWidget(self.scada_save)
         top.addStretch()
         self.scada_sync = QLabel('MuJoCo · модель')
         self.scada_sync.setWordWrap(True)
@@ -56,6 +61,13 @@ class ScadaSystemMixin:
         return page
 
     # ---------------- СТРАНИЦА 2B: SCADA ПРИВОДЫ И ПАРАМЕТРЫ (#4) ----------------
+    def _export_scada_chart(self):
+        canvas=self.scada_schema
+        axis=f'J{canvas.selected+1}'
+        if not canvas.overview:
+            canvas.repaint()
+            save_png(self,[(canvas,canvas.chart_rect)],f'{axis}   /   Паспорт оси',f'scada_{axis}')
+
     def _page_scada_drives(self):
         """Параметры приводов, редукторов, энкодеров, пневматики — на отдельной вкладке."""
         page = QWidget()
@@ -335,14 +347,14 @@ class ScadaSystemMixin:
             name=j['name']
             model,rated,kt=MOTORS[i]
             valid=sim or self._fresh
-            pos=f"{j['angle']:.2f}{unit}" if valid else 'нет данных'
+            pos=f"{j['angle']:.3f}{unit}" if valid else 'нет данных'
             self.enc_labels[name].setText(pos)
-            speed=f"{axis['speed']:.2f}" if valid and (sim or axis.get('has_velocity')) else '—'
+            speed=f"{axis['speed']:.3f}" if valid and (sim or axis.get('has_velocity')) else '—'
             effort=axis.get('effort') if valid else None
             self._fill_row(self.servo_table,i,[name,model,
-                f"{axis['curr']:.2f}" if sim else '—',
+                f"{axis['curr']:.3f}" if sim else '—',
                 f'{effort:.3f}' if effort is not None else '—',speed,
-                f"{j['temp']:.1f}" if sim else '—',
+                f"{j['temp']:.3f}" if sim else '—',
                 f"{100*axis['curr']/rated:.0f} %" if sim else '—'])
             self._fill_row(self.mech_table,i,[name,('Плечо','Предплечье','Ход Z','Инструмент')[i],
                 f"{j.get('travel',0):.1f}{unit}" if sim else "—",f'{rated:.3f}',f'{kt:.4f}'])

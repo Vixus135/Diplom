@@ -32,6 +32,21 @@ J3_VISUAL_SIGN = 1.0
 # Requested engineering correction: lower the nominal CAD carriage/tool
 # reference by 120 mm.  This is a frame correction, not a change of the
 # controller stroke, which remains -50..+150 mm.
+SIM_DT = 0.020
+AXIS_SPEEDS = (450., 720., 1300., 2400.)  # °/s, °/s, mm/s, °/s
+MANUAL_TCP_RATE = 250.  # mm/s, nominal model command, not a safety monitor
+WRIST_JOG_RATE = 90.  # °/s, simulation setting for a centred tool
+
+
+def manual_rates(j2_deg, override):
+    """Single-axis joint jog rates in display units per second."""
+    radius = math.hypot(L1 + L2*math.cos(math.radians(j2_deg)),
+                        L2*math.sin(math.radians(j2_deg)))
+    caps = (math.degrees(MANUAL_TCP_RATE/max(L1,radius)),
+            math.degrees(MANUAL_TCP_RATE/L2), MANUAL_TCP_RATE, WRIST_JOG_RATE)
+    return tuple(min(cap,limit)*override/100 for cap,limit in zip(caps,AXIS_SPEEDS))
+
+
 J3_NOMINAL_Z_SHIFT_M = -0.120
 # The previous calibration used x=461 mm for J2.  The requested visual
 # correction is +10 mm, so the active J2 pivot is now x=471 mm.  This is a
@@ -63,6 +78,7 @@ from logging.handlers import RotatingFileHandler
 from PyQt5.QtCore import QStandardPaths
 from control_runtime import CommandArbiter, OperatingMode, Ros2ReadOnlyWorker
 from scada_system import ScadaSystemMixin, MOTORS
+from graph_export import save_png
 from diagnostics import build_diagnostics, update_axes
 from scada_panel import ScadaSchemaCanvas
 from trajectory_rules import DEFAULT_POLYGON, HELP, parse_rules, check_segment
@@ -1460,6 +1476,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         self._log_tick = 0
         # Режим воспроизведения траектории: робот движется по waypoint-ам
         self._traj_mode = False
+        self._jog = None
         self._manual_mode = True   # По умолчанию MANUAL (mode_combo index=0)
         self._traj_wp_idx = 0       # текущий waypoint (откуда едем)
         self._traj_progress = 0.0   # 0.0 → 1.0 между wp[idx] и wp[idx+1]
@@ -1670,7 +1687,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         if self.diag_state.styleSheet()!=style:
             self.diag_state.setStyleSheet(style)
         values=[self.energy_monitor_labels[k].text() if sim else 'Нет измерения' for k in ('power','total')]
-        values.append('   '.join(f'{key.upper()} {v:.1f}' for key,v in r.tcp.items())
+        values.append('   '.join(f'{key.upper()} {v:.3f}' for key,v in r.tcp.items())
                       if sim or self._fresh else 'Нет данных')
         for card,value in zip(self.card_values,values):
             card.setText(value)
@@ -1740,10 +1757,17 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         self.ov_drive=QPushButton()
         self.ov_drive.clicked.connect(self.drive.click)
         controls.addWidget(self.ov_drive,0,1)
+        self.ov_rate=QSlider(Qt.Horizontal)
+        self.ov_rate.setRange(1,100)
+        self.ov_rate.setValue(self.gen_ovr_slider.value())
+        self.ov_rate.valueChanged.connect(self.gen_ovr_slider.setValue)
+        self.gen_ovr_slider.valueChanged.connect(self.ov_rate.setValue)
+        self.ov_rate.setToolTip('GenOVR · скорость движения в процентах')
+        controls.addWidget(self.ov_rate,1,1)
         self.ov_info=QLabel()
         self.ov_info.setAlignment(Qt.AlignCenter)
         self.ov_info.setStyleSheet('background:transparent;font-weight:bold')
-        controls.addWidget(self.ov_info,1,0,1,2)
+        controls.addWidget(self.ov_info,1,0)
         self.ov_jog=QWidget()
         jog=QGridLayout(self.ov_jog)
         jog.setContentsMargins(0,0,0,0)
@@ -1755,10 +1779,10 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
             name.setAlignment(Qt.AlignCenter)
             self.ov_names.append(name)
             jog.addWidget(name,0,i*2,1,2)
-            for k,(sign,fn) in enumerate((('−',self._jog_decrement),('+',self._jog_increment))):
+            for k,sign in enumerate(('−','+')):
                 button=QPushButton(sign)
                 button.setAccessibleName(axis+' '+sign)
-                button.clicked.connect(lambda _,n=axis,move=fn: move(n))
+                self._bind_jog(button,i,2*k-1)
                 self.ov_steps[axis,sign]=button
                 jog.addWidget(button,1,i*2+k)
         controls.addWidget(self.ov_jog,2,0,1,2)
@@ -1778,12 +1802,16 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         return page
 
     def eventFilter(self,obj,event):
+        if (self._jog and self._jog[0] is obj and event.type() in
+                (QEvent.Hide,QEvent.WindowDeactivate,QEvent.FocusOut,QEvent.EnabledChange)):
+            self._jog=None
         if event.type()==QEvent.Resize and obj is getattr(self,'page_overview',None):
             wide = obj.width() >= 1050 and obj.width() > self.screen().availableGeometry().width()*.57
             self.overview_box.setDirection(QBoxLayout.LeftToRight if wide else QBoxLayout.TopToBottom)
             self.cards.setVisible(wide)
             full=wide and obj.height()>=545
-            self.ov_info.setVisible(full)
+            self.ov_info.setVisible(full or self._manual_mode)
+            self.ov_rate.setVisible(self._manual_mode)
             if getattr(self,'_ov_full',None)!=full:
                 self._ov_full=full
                 jog=self.ov_jog.layout()
@@ -1793,12 +1821,12 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
                     jog.addWidget(name,i if full else 0,0 if full else 2*i,1,1 if full else 2)
                     for k,sign in enumerate(('−','+')):
                         button=self.ov_steps[axis,sign]
-                        button.setText(sign+(' 1 мм' if i==2 else ' 1°') if full else sign)
+                        button.setText(sign)
                         button.setMinimumHeight(38 if full else 26)
                         jog.addWidget(button,i if full else 1,k+1 if full else 2*i+k)
                 for btn in (self.ov_start,self.ov_hold):
                     btn.setMinimumHeight(52 if full else 26)
-            self.overview_panel.setMaximumHeight(16777215 if wide else 295)
+            self.overview_panel.setMaximumHeight(16777215 if wide else 320)
             self.view_3d.setMinimumHeight(220 if wide else 130)
             self.joint_table.setFixedHeight(min(265,max(165,obj.height()//3)) if wide else 160)
             self.overview_box.setStretch(1,1 if wide else 0)
@@ -1819,7 +1847,12 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
             info='E-STOP · сброс на основном пульте'
         elif not manual and self._plan:
             info+=f'    /    Шаг {self._step+1} из {len(self._plan)}'
-        self.ov_info.setText(info+f'    /    GenOVR {self.gen_ovr_slider.value()} %')
+        self.ov_info.setText(info+f'   ·   GenOVR {self.gen_ovr_slider.value()} %')
+        self.ov_info.setVisible(manual or getattr(self,'_ov_full',False))
+        self.ov_rate.setVisible(manual)
+        if getattr(self,'_ov_manual',None)!=manual:
+            self.ov_controls.layout().addWidget(self.ov_info,1,0,1,1 if manual else 2)
+        self._ov_manual=manual
         self.ov_drive.setText('Отключить привод' if self.drive.isChecked() else 'Включить привод')
         self.ov_drive.setEnabled(self.drive.isEnabled())
         self.ov_jog.setVisible(manual)
@@ -1894,6 +1927,9 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         mon_bottom = QHBoxLayout()
         mon_bottom.addWidget(QLabel('Метод: P = U·I, E = ΣP·Δt; вспомогательное потребление контроллера включено.'))
         mon_bottom.addStretch()
+        save_power=QPushButton('Сохранить PNG')
+        save_power.clicked.connect(lambda: save_png(self,[(self.power_plot,None)],'Потребляемая мощность, Вт','power'))
+        mon_bottom.addWidget(save_power)
         reset_btn = QPushButton('Сбросить накопленную энергию')
         reset_btn.clicked.connect(self._reset_energy_monitor)
         mon_bottom.addWidget(reset_btn)
@@ -1989,7 +2025,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         self.energy_peak_w = max(self.energy_peak_w, total_power)
         self.energy_history.append((self.sim_t, total_power))
         self.energy_history = self.energy_history[-1500:]
-        self.energy_monitor_labels['power'].setText(f'{total_power:.1f} Вт')
+        self.energy_monitor_labels['power'].setText(f'{total_power:.3f} Вт')
         self.energy_monitor_labels['total'].setText(f'{self.energy_total_wh:.3f} Вт·ч')
         self.energy_monitor_labels['peak'].setText(f'{self.energy_peak_w:.1f} Вт')
         total_axis_energy = sum(self.energy_axis_wh)
@@ -2658,6 +2694,7 @@ END Demo"""
         self.statusBar().showMessage(msg)
 
     def _freeze(self,r):
+        self._jog=None
         self._hold_active = True
         for j in r.joints:
             j['target'] = j['angle']
@@ -2770,7 +2807,7 @@ END Demo"""
         if q is None:
             self._fraction += .02/max(.02,v)
         else:
-            duration = max(.25, 1.5*max(abs(x-y)/limit for x,y,limit in zip(a,q,(450,720,1300,2400))))
+            duration = max(.25, 1.5*max(abs(x-y)/limit for x,y,limit in zip(a,q,AXIS_SPEEDS)))
             scale = self.gen_ovr_slider.value()/100 * v/100
             self._fraction = min(1., self._fraction+.02*scale/duration)
             t = self._fraction**2 * (3 - 2*self._fraction)
@@ -2909,7 +2946,8 @@ END Demo"""
         self.runtime_status_lbl = QLabel()
         self.r1c4_prog_lbl = QLabel('STOPPED')
         # === JOG-КНОПКИ (по образцу TP5: стрелки + «+»/«−», без джойстиков) ===
-        self.jog_grp = QGroupBox('Ручное управление (JOG — кнопки +/−, только в MANUAL)')
+        self.jog_grp = QGroupBox('Ручное управление · удерживайте − / + для движения · скорость задания при текущем GenOVR')
+        self.jog_labels=[]
         jog_lay = QGridLayout(self.jog_grp)
         jog_lay.setSpacing(4)
         self.pendant_sliders = {}  #保留兼容性 (для sim_tick)
@@ -2922,17 +2960,16 @@ END Demo"""
             lbl = QLabel(f'{jname} ({unit}):')
             lbl.setStyleSheet('font-weight: bold; font-size: 11px;')
             lbl.setAlignment(Qt.AlignCenter)
+            self.jog_labels.append(lbl)
             jog_lay.addWidget(lbl, 0, col * 3, 1, 3)
             # Кнопка «−»
             btn_minus = QPushButton('−')
             btn_minus.setFixedSize(36, 36)
             btn_minus.setStyleSheet('font-size: 16px; font-weight: bold;')
-            btn_minus.setAutoRepeat(True)
-            btn_minus.setAutoRepeatInterval(50)
-            btn_minus.clicked.connect(lambda _, n=jname: self._jog_decrement(n))
+            self._bind_jog(btn_minus,col,-1)
             jog_lay.addWidget(btn_minus, 1, col * 3)
             # Значение — редактируемая ячейка; Enter/выход применяет число.
-            val_edit = QLineEdit('0.0')
+            val_edit = QLineEdit('0.000')
             val_edit.setAlignment(Qt.AlignCenter)
             val_edit.setStyleSheet(f'color: {self.colors["accent"].name()}; font-weight: bold; font-size: 10px;')
             val_edit.setMinimumWidth(70)
@@ -2945,9 +2982,7 @@ END Demo"""
             btn_plus = QPushButton('+')
             btn_plus.setFixedSize(36, 36)
             btn_plus.setStyleSheet('font-size: 16px; font-weight: bold;')
-            btn_plus.setAutoRepeat(True)
-            btn_plus.setAutoRepeatInterval(50)
-            btn_plus.clicked.connect(lambda _, n=jname: self._jog_increment(n))
+            self._bind_jog(btn_plus,col,1)
             jog_lay.addWidget(btn_plus, 1, col * 3 + 2)
             # Кэш для совместимости с sim_tick (обновляется через кнопки)
             self.pendant_sliders[jname] = btn_plus  # заглушка (hasattr проверка)
@@ -3178,48 +3213,60 @@ END Demo"""
         )
 
 
-    def _jog_increment(self, name):
-        """Увеличить положение сустава на один целый шаг."""
-        if self._runtime_mode is not OperatingMode.SIMULATION or not getattr(self, '_manual_mode', False) or self._hold_active:
-            return
-        r = self.get_current_robot()
-        if r is None:
-            return
-        for j in r.joints:
-            if j['name'] == name:
-                base = j.get('target', j['angle'])
-                new_val = min(j['max'], base + 1.0)
-                j['target'] = new_val
-                if not self._physics_enabled:
-                    j['angle'] = new_val
-                self._update_jog_label(name, new_val)
-                return
+    def _bind_jog(self,button,index,direction):
+        button.setAutoRepeat(False)
+        button.setToolTip('Удерживайте для движения. Скорость задаёт GenOVR.')
+        button.pressed.connect(lambda: self._begin_jog(button,index,direction))
+        button.released.connect(lambda: self._end_jog(button))
+        button.installEventFilter(self)
 
+    def _jog_ready(self,r):
+        return (r is not None and self._runtime_mode is OperatingMode.SIMULATION
+                and self._manual_mode and not self._hold_active and r.r1c4_estop
+                and self.drive.isChecked() and self.physics.connected)
 
-    def _jog_decrement(self, name):
-        """Уменьшить положение сустава на один целый шаг."""
-        if self._runtime_mode is not OperatingMode.SIMULATION or not getattr(self, '_manual_mode', False) or self._hold_active:
+    def _begin_jog(self,button,index,direction):
+        r=self.get_current_robot()
+        if not self._jog_ready(r) or self._jog is not None:
             return
-        r = self.get_current_robot()
-        if r is None:
-            return
-        for j in r.joints:
-            if j['name'] == name:
-                base = j.get('target', j['angle'])
-                new_val = max(j['min'], base - 1.0)
-                j['target'] = new_val
-                if not self._physics_enabled:
-                    j['angle'] = new_val
-                self._update_jog_label(name, new_val)
-                return
+        self._jog=(button,index,direction,False)
 
+    def _end_jog(self,button):
+        if self._jog and self._jog[0] is button:
+            r=self.get_current_robot()
+            # A tap entirely between timer ticks is one control period.
+            if not self._jog[3] and self._jog_ready(r):
+                self._step_jog(r)
+            self._jog=None
+
+    def _step_jog(self,r):
+        button,i,direction,started=self._jog
+        j=r.joints[i]
+        rate=manual_rates(r.joints[1]['angle'],self.gen_ovr_slider.value())[i]
+        # Replace pending typed destinations with the current actuator command.
+        if not started:
+            for k,joint in enumerate(r.joints):
+                ctrl=self.physics.data.ctrl[k]
+                joint['target']=float(ctrl*1000 if k==2 else math.degrees(ctrl))
+        value=j['target']+direction*rate*SIM_DT
+        j['target']=min(j['max'],max(j['min'],value))
+        self._jog=(button,i,direction,True)
+
+    def _update_jog_rates(self,r):
+        rates=manual_rates(r.joints[1]['angle'],self.gen_ovr_slider.value())
+        for i,rate in enumerate(rates):
+            unit='мм/с' if i==2 else '°/с'
+            title=f'J{i+1}   ·   {rate:.3f} {unit}'
+            self.jog_labels[i].setText(title)
+            if getattr(self,'_ov_full',False):
+                self.ov_names[i].setText(title)
 
     def _update_jog_label(self, name, value):
         """Обновить редактируемое поле JOG, не затирая ввод в процессе."""
         edit = self.pendant_jog_edits.get(name)
         if edit is None or edit.hasFocus():
             return
-        edit.setText(f'{value:.1f}')
+        edit.setText(f'{value:.3f}')
 
     def _on_joint_edit_finished(self, name, edit):
         """Применить значение, введённое оператором в ячейку J1..J4."""
@@ -3228,6 +3275,8 @@ END Demo"""
         r = self.get_current_robot()
         if r is None:
             return
+        if not edit.isModified():
+            return
         text = edit.text().strip().replace(',', '.')
         try:
             value = float(text)
@@ -3235,7 +3284,7 @@ END Demo"""
             self.statusBar().showMessage(f'{name}: введите число')
             for j in r.joints:
                 if j['name'] == name:
-                    edit.setText(f'{j["angle"]:.1f}')
+                    edit.setText(f'{j["angle"]:.3f}')
                     return
             return
         for j in r.joints:
@@ -3243,14 +3292,14 @@ END Demo"""
                 continue
             if not j['min'] <= value <= j['max']:
                 self._alarm(f"SIM-101 · {name}: {value}, допустимо {j['min']}…{j['max']}")
-                edit.setText(str(j['angle']))
+                edit.setText(f"{j['angle']:.3f}")
                 return
             j['target'] = value
             if not self._physics_enabled:
                 j['angle'] = value
-            edit.setText(f'{value:.1f}')
+            edit.setText(f'{value:.3f}')
             unit = 'мм' if j['kind'] == 'lin' else '°'
-            self.statusBar().showMessage(f'{name}: установлено {value:.1f} {unit}')
+            self.statusBar().showMessage(f'{name}: установлено {value:.3f} {unit}')
             return
 
 
@@ -3588,6 +3637,17 @@ END Demo"""
             self._advance(r)
             motion_enabled = not self._hold_active
 
+        if self._jog:
+            if self._jog[0].isDown() and motion_enabled and self._jog_ready(r):
+                self._step_jog(r)
+            else:
+                self._jog=None
+        if simulation:
+            self._update_jog_rates(r)
+        else:
+            for i,lbl in enumerate(self.jog_labels):
+                lbl.setText(f'J{i+1} · только чтение')
+
         # Состояние покоя: в MANUAL/HOLD при совпадении target и фактической
         # позиции робот не движется, поэтому датчики должны удерживать значения.
         target_delta = [
@@ -3614,8 +3674,8 @@ END Demo"""
                 for j in r.joints
             ]
             if self._manual_mode:
-                for i,rate in enumerate((450,720,1.3,2400)):
-                    step = .02*speed*(rate if i==2 else math.radians(rate))
+                for i,rate in enumerate(manual_rates(r.joints[1]['angle'],self.gen_ovr_slider.value())):
+                    step = SIM_DT*(rate/1000 if i==2 else math.radians(rate))
                     current = self.physics.data.ctrl[i]
                     target_rad[i] = min(current+step,max(current-step,target_rad[i]))
             self.physics.set_target_positions(target_rad)
@@ -3713,10 +3773,10 @@ END Demo"""
         self.axis_table.setRowCount(len(r.r1c4_axes))
         for i, ax in enumerate(r.r1c4_axes):
             self.axis_table.setItem(i, 0, QTableWidgetItem(ax['name']))
-            self.axis_table.setItem(i, 1, QTableWidgetItem(f"{ax['pos']:+.1f}"))
-            self.axis_table.setItem(i, 2, QTableWidgetItem(f"{ax['speed']:.1f}"))
-            self.axis_table.setItem(i, 3, QTableWidgetItem(f"{ax['curr']:.1f}"))
-            self.axis_table.setItem(i, 4, QTableWidgetItem(f"{ax['temp']:.1f}"))
+            self.axis_table.setItem(i, 1, QTableWidgetItem(f"{ax['pos']:+.3f}"))
+            self.axis_table.setItem(i, 2, QTableWidgetItem(f"{ax['speed']:.3f}"))
+            self.axis_table.setItem(i, 3, QTableWidgetItem(f"{ax['curr']:.3f}"))
+            self.axis_table.setItem(i, 4, QTableWidgetItem(f"{ax['temp']:.3f}"))
             if not simulation:
                 for column in (3,4):
                     self.axis_table.item(i,column).setText('—')
@@ -3728,7 +3788,7 @@ END Demo"""
         # Таблица суставов (обзор)
         self.joint_table.setRowCount(len(r.joints))
         for i, j in enumerate(r.joints):
-            vals = [j['name'], f"{j['angle']:+.1f}", f"{j['min']:.0f}", f"{j['max']:.0f}", f"{j['temp']:.1f}", f"{j['load']:.0f}"]
+            vals = [j['name'], f"{j['angle']:+.3f}", f"{j['min']:.3f}", f"{j['max']:.3f}", f"{j['temp']:.3f}", f"{j['load']:.3f}"]
             if not simulation:
                 vals[4:]=['—','—']
                 if not self._fresh:
@@ -3766,7 +3826,10 @@ END Demo"""
         if hasattr(self, 'pendant_slider_labels'):
             for j in r.joints:
                 if j['name'] in self.pendant_slider_labels:
-                    self._update_jog_label(j['name'], j['angle'])
+                    if not simulation and not self._fresh:
+                        self.pendant_jog_edits[j['name']].setText('—')
+                    else:
+                        self._update_jog_label(j['name'], j['angle'])
                     # Обновить внутреннее jog_values для синхронизации
                     if hasattr(self, 'pendant_jog_values'):
                         ratio = (j['angle'] - j['min']) / (j['max'] - j['min']) if j['max'] != j['min'] else 0.5
@@ -3779,19 +3842,19 @@ END Demo"""
         # Обновить ARM_POS / ARM_JNTP на пульте (по образцу TP5 Motion Page) — всегда,
         # потому что пульт должен показывать live данные даже когда не активен
         if hasattr(self, 'arm_pos_labels'):
-            self.arm_pos_labels['X'].setText(f'{r.tcp["x"]:.1f}')
-            self.arm_pos_labels['Y'].setText(f'{r.tcp["y"]:.1f}')
-            self.arm_pos_labels['Z'].setText(f'{r.tcp["z"]:.1f}')
+            self.arm_pos_labels['X'].setText(f'{r.tcp["x"]:.3f}')
+            self.arm_pos_labels['Y'].setText(f'{r.tcp["y"]:.3f}')
+            self.arm_pos_labels['Z'].setText(f'{r.tcp["z"]:.3f}')
             a1 = math.radians(r.joints[0]['angle'])
             a2 = math.radians(r.joints[1]['angle'])
             # Euler angles (упрощённо для SCARA: A=J1+J2, E=0, R=0)
-            self.arm_pos_labels['A'].setText(f'{r.joints[0]["angle"] + r.joints[1]["angle"]:.1f}°')
-            self.arm_pos_labels['E'].setText('0.0°')
-            self.arm_pos_labels['R'].setText('0.0°')
+            self.arm_pos_labels['A'].setText(f'{r.joints[0]["angle"] + r.joints[1]["angle"]:.3f}°')
+            self.arm_pos_labels['E'].setText('0.000°')
+            self.arm_pos_labels['R'].setText('0.000°')
             for i, jn in enumerate(['J1', 'J2', 'J3', 'J4']):
                 if i < len(r.joints):
                     unit = 'мм' if r.joints[i]['kind'] == 'lin' else '°'
-                    self.arm_pos_labels[jn].setText(f'{r.joints[i]["angle"]:.1f}{unit}')
+                    self.arm_pos_labels[jn].setText(f'{r.joints[i]["angle"]:.3f}{unit}')
         if not simulation and not self._fresh:
             for label in self.arm_pos_labels.values():
                 label.setText('—')
@@ -3842,7 +3905,7 @@ END Demo"""
             if i < self.joint_table.rowCount():
                 item = self.joint_table.item(i, 1)
                 if item:
-                    item.setText(f"{j['angle']:+.1f}")
+                    item.setText(f"{j['angle']:+.3f}")
 
     def emergency_stop(self):
         if not getattr(self,'_latched',False):

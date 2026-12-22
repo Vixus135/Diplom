@@ -7,6 +7,7 @@ from PyQt5.QtGui import QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox
 
 from control_runtime import OperatingMode
+from graph_export import trend_button
 
 PAIRS = {
     'servo': ('Ток двигателя', 'Температура'),
@@ -94,7 +95,7 @@ class Trend(QWidget):
 
         text(12,18,w-112,PAIRS[self.kind][self.index],c['text'],bold=True)
         last=points[-1][1] if points else None
-        text(w-115,18,103,f'{last:.2f} {unit}' if last is not None else '—',color,True,True)
+        text(w-115,18,103,f'{last:.3f} {unit}' if last is not None else '—',color,True,True)
         values=[v for _,v in points if v is not None]
         if not values:
             message='Ожидание данных' if not points else 'Нет данных по этому каналу'
@@ -152,4 +153,5 @@ def add_trends(app, layout, kind):
         charts.addWidget(chart,1)
         app.trends.append(chart)
     box.addLayout(charts,1)
+    header.addWidget(trend_button(app,kind,app.trends[-2:],PAIRS[kind]))
     layout.addWidget(group,3)

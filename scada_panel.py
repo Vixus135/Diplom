@@ -54,6 +54,7 @@ class ScadaSchemaCanvas(QWidget):
 
     def toggle_view(self):
         self.overview = not self.overview
+        self.app.scada_save.setVisible(not self.overview)
         self.app.scada_switch.setText('Паспорта осей  →' if self.overview else '←  Общая схема')
         self.rows = []
         self.joint_hits = []
@@ -187,8 +188,8 @@ class ScadaSchemaCanvas(QWidget):
             top = cy-9
             base = rect.bottom()-11
             unit='мм' if i==2 else '°'
-            speed=f"{axis['speed']:.1f} {unit}/с" if fresh and (sim or axis.get('has_velocity')) else '—'
-            pos=f"{j['angle']:+.2f} {unit}" if fresh else '—'
+            speed=f"{axis['speed']:.3f} {unit}/с" if fresh and (sim or axis.get('has_velocity')) else '—'
+            pos=f"{j['angle']:+.3f} {unit}" if fresh else '—'
             alarm = sim and (j['load']>=88 or j['temp']>40 or self.app._delay_count[i]>=25)
             accent='warn' if alarm else 'power' if chosen else 'muted'
             label(15,top-10,46,'J'+str(i+1),19,accent,True)
@@ -201,7 +202,7 @@ class ScadaSchemaCanvas(QWidget):
             p.drawEllipse(QPointF(motor+16,top),15,15)
             label(motor,top,32,'M',15,'power',True,Qt.AlignCenter)
             label(motor+43,top-10,encoder-motor-92,
-                  f"{axis['curr']:.2f} А   ·   {j['temp']:.1f} °C" if sim else 'Ток и t° недоступны',13,'text',True)
+                  f"{axis['curr']:.3f} А   ·   {j['temp']:.3f} °C" if sim else 'Ток и t° недоступны',13,'text',True)
             label(motor+43,top+11,encoder-motor-92,speed,13,'muted')
             line(encoder-44,top-2,encoder-8,top-2,'muted')
             line(encoder-44,top+2,encoder-8,top+2,'muted')
@@ -252,6 +253,7 @@ class ScadaSchemaCanvas(QWidget):
         label(x,y,width,('Ток модели, А' if sim else 'Положение, '+units)+'   ·   20 с',13,'text',True)
         # Shared monotonic clock, fixed engineering scale, explicit telemetry gaps.
         graph=QRectF(x+37,y+25,width-40,detail.bottom()-y-81)
+        self.chart_rect=QRectF(x-8,y-15,width+16,detail.bottom()-y-3).toAlignedRect()
         low,high=(0,rated*1.2) if sim else (j['min'],j['max'])
         for k in range(3):
             yy=graph.top()+k*graph.height()/2

@@ -356,11 +356,11 @@ def update_axes(app, robot, sim, sample=True):
             state='Приём' if app._fresh else 'Нет данных'
         if len(issues)>1:
             state+=f' +{len(issues)-1}'
-        err=f'{delta:+.2f}{unit}' if sim else '—'
+        err=f'{delta:+.3f}{unit}' if sim else '—'
         app.fe_labels[j['name']].setText(err)
-        app._fill_row(app.diag_table,i,[j['name'],f'{cmd:.2f}{unit}' if sim else '—',
-            f'{pos:.2f}{unit}' if sim or app._fresh else '—',err,
-            f"{axis['curr']:.2f}" if sim else '—',f"{j['temp']:.1f}" if sim else '—','',state])
+        app._fill_row(app.diag_table,i,[j['name'],f'{cmd:.3f}{unit}' if sim else '—',
+            f'{pos:.3f}{unit}' if sim or app._fresh else '—',err,
+            f"{axis['curr']:.3f}" if sim else '—',f"{j['temp']:.3f}" if sim else '—','',state])
         col=app.colors['warn' if issues or not (sim or app._fresh) else 'ok' if tracking else 'mid']
         app.diag_table.item(i,7).setForeground(col)
         bar=app.diag_bars[i]
@@ -375,7 +375,7 @@ def update_axes(app, robot, sim, sample=True):
             if sim:
                 report='Контроль включён' if tracking else 'Остановка' if not robot.r1c4_estop else 'Пауза'
                 readings=[('Разница',err,f'±{limit}{unit}',app._delay_count[i]>=25),
-                          ('Температура',f"{j['temp']:.1f} °C",'40 °C',j['temp']>40),
+                          ('Температура',f"{j['temp']:.3f} °C",'40 °C',j['temp']>40),
                           ('Нагрузка',f"{j['load']:.1f} %",'88 %',j['load']>=88)]
                 action='  '.join(reason+' — '+tip for reason,tip in issues)
                 if not action:
@@ -384,11 +384,11 @@ def update_axes(app, robot, sim, sample=True):
                             'Контроль отставания приостановлен. Он включается при разрешении движения.')
             else:
                 report=app._feedback
-                speed=f"{axis['speed']:.2f}{unit}/с" if app._fresh and axis.get('has_velocity') else '—'
+                speed=f"{axis['speed']:.3f}{unit}/с" if app._fresh and axis.get('has_velocity') else '—'
                 effort=axis.get('effort') if app._fresh else None
-                readings=[('Положение',f"{pos:.2f}{unit}" if app._fresh else '—','',False),
+                readings=[('Положение',f"{pos:.3f}{unit}" if app._fresh else '—','',False),
                           ('Скорость',speed,'',False),
-                          ('Усилие',f"{effort:.2f} "+('Н' if i==2 else 'Н·м') if effort is not None else '—','',False)]
+                          ('Усилие',f"{effort:.3f} "+('Н' if i==2 else 'Н·м') if effort is not None else '—','',False)]
                 action=('Получено положение. Для оценки отставания нужна отдельная команда задания.' if app._fresh
                         else 'Проверьте публикацию /joint_states и имена всех четырёх осей.')
             for tile,(title,value,limit_text,flag) in zip(app.metrics,readings):
@@ -402,8 +402,8 @@ def update_axes(app, robot, sim, sample=True):
             margin=f"До ближайшего предела {min(pos-j['min'],j['max']-pos):.1f}{unit}" if sim or app._fresh else 'Положение неизвестно'
             details=[motor,limits,margin]
             if sim:
-                details.extend([f"Скорость {axis['speed']:.1f}{unit}/с",
-                                f"Ток {axis['curr']:.2f} А из {rated:.3f} А ном."])
+                details.extend([f"Скорость {axis['speed']:.3f}{unit}/с",
+                                f"Ток {axis['curr']:.3f} А из {rated:.3f} А ном."])
             app.axis_details.setText('     ·     '.join(details))
             app.axis_action.setText(action)
     app.diag_hint.setText('Разница = задание минус факт. Порог отставания превышен при отклонении более 3° (J3 — 5 мм) в течение 25 тактов. Пороги учебные.' if sim else

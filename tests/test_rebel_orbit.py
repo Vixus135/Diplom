@@ -266,9 +266,10 @@ def test_overview_pendant(window):
     r=w.get_current_robot()
     assert len(w.card_values)==3
     assert w.ov_start.isHidden() and w.ov_hold.isHidden()
-    r.joints[2]['target']=2.25
+    w.ov_rate.setValue(25)
     w.ov_steps['J3','+'].click()
-    assert r.joints[2]['target']==3.25
+    assert r.joints[2]['target']==pytest.approx(1.25)
+    w.ov_rate.setValue(100)
     w.ov_drive.click()
     assert not w.drive.isChecked() and not w.ov_jog.isEnabled()
     w.ov_mode.setCurrentIndex(1)
@@ -315,3 +316,92 @@ def test_subsystem_trends(window):
         ('servo',0),('servo',1),('air',0),('air',1),('mechanics',1),('encoder',1)))
     receive(2.5)
     assert last('encoder',0) is None
+
+
+def test_jog_time_override_and_release(window):
+    from PyQt5.QtTest import QTest
+    w=window
+    r=w.get_current_robot()
+    j=r.joints[2]
+    assert w.sim_timer.interval()/1000==pril.SIM_DT
+    w.gen_ovr_slider.setValue(10)
+    assert w.ov_rate.value()==10
+    for button in (w.pendant_sliders['J3'],w.ov_steps['J3','+']):
+        start=w.physics.data.ctrl[2]*1000
+        QTest.mousePress(button,pril.Qt.LeftButton)
+        for _ in range(10):
+            w.sim_tick()
+        assert j['target']==pytest.approx(start+5.)
+        w.ov_rate.setValue(20)
+        for _ in range(10):
+            w.sim_tick()
+        QTest.mouseRelease(button,pril.Qt.LeftButton)
+        assert j['target']==pytest.approx(start+15.)
+        w.sim_tick()
+        assert j['target']==pytest.approx(start+15.)
+        assert w.pendant_jog_edits['J3'].text()==f"{j['angle']:.3f}"
+        w.ov_rate.setValue(10)
+    w.gen_ovr_slider.setValue(100)
+    button=w.ov_steps['J3','−']
+    QTest.mousePress(button,pril.Qt.LeftButton)
+    for _ in range(20):
+        w.sim_tick()
+    assert j['target']==-50
+    w.ov_drive.click()
+    assert w._jog is None
+    QTest.mouseRelease(button,pril.Qt.LeftButton)
+    assert not w.drive.isChecked()
+
+
+def test_manual_rates_geometry():
+    extended=pril.manual_rates(0,100)
+    assert math.radians(extended[0])*(pril.L1+pril.L2)==pytest.approx(250)
+    assert math.radians(extended[1])*pril.L2==pytest.approx(250)
+    assert pril.manual_rates(130,100)[0]>extended[0]
+    assert pril.manual_rates(0,50)==pytest.approx([v/2 for v in extended])
+
+
+def test_export_graphs(window,tmp_path,monkeypatch):
+    from PyQt5.QtGui import QImage
+    w=window
+    w.sim_tick()
+    path=tmp_path/'график'
+    monkeypatch.setattr(pril.QFileDialog,'getSaveFileName',lambda *args:(str(path),''))
+    for i in range(2,6):
+        page=w.scada_tabs.widget(i)
+        button=next(b for b in page.findChildren(pril.QPushButton) if b.menu())
+        for k,action in enumerate(button.menu().actions()):
+            path=tmp_path/f'график-{i}-{k}'
+            action.trigger()
+            assert not QImage(str(path)+'.png').isNull()
+    path=tmp_path/'power'
+    next(b for b in w.energy_tabs.widget(0).findChildren(pril.QPushButton)
+         if b.text()=='Сохранить PNG').click()
+    assert not QImage(str(path)+'.png').isNull()
+    path=tmp_path/'scada'
+    w.scada_switch.click()
+    w.scada_schema.grab()
+    w.scada_save.click()
+    assert not QImage(str(path)+'.png').isNull()
+
+
+def test_jog_focus_loss_and_stop(window):
+    from PyQt5.QtTest import QTest
+    w=window
+    b=w.ov_steps['J1','+']
+    QTest.mousePress(b,pril.Qt.LeftButton)
+    w.sim_tick()
+    assert w._jog is not None
+    w.eventFilter(b,pril.QEvent(pril.QEvent.WindowDeactivate))
+    assert w._jog is None
+    j=w.get_current_robot().joints[0]
+    value=j['target']
+    w.sim_tick()
+    assert j['target']==value
+    QTest.mouseRelease(b,pril.Qt.LeftButton)
+    QTest.mousePress(b,pril.Qt.LeftButton)
+    w._pendant_estop()
+    assert w._jog is None
+    QTest.mouseRelease(b,pril.Qt.LeftButton)
+    w.sim_tick()
+    assert j['angle']==j['target']
