@@ -82,8 +82,9 @@ from scada_system import ScadaSystemMixin, MOTORS
 from motor_thermal import AMBIENT_C, update_motor_temperatures
 from pdl_runtime import Machine, Motion, PdlError, Position, RunLogs, Snapshot, parse_program
 from pdl_telemetry import RunTelemetry
-from motor_current import estimate_current, IDLE_A
-from pdl_scan import run_pdl_batch
+from motor_current import FeedbackCurrentModel, estimate_j3_hold_current, IDLE_A
+from pdl_scan import run_pdl_batch, PdlScanClock, PDL_SCAN_PERIOD_S
+from motion_profile import profile_metadata
 from graph_export import save_png
 from diagnostics import build_diagnostics, update_axes
 from scada_panel import ScadaSchemaCanvas
@@ -488,7 +489,7 @@ class PhysicsEngine:
           <geom type="mesh" mesh="link2" pos="{fmt(gp_link2)}"/>
           <body name="link4" pos="{fmt(body_link4)}" gravcomp="1">
             <inertial pos="0 0 -0.1" mass="0.5" diaginertia="0.005 0.005 0.002"/>
-            <joint name="J3" type="slide" axis="0 0 1" range="-0.05 0.15" damping="8.0" frictionloss="0.15" armature="0.01"/>
+            <joint name="J3" type="slide" axis="0 0 1" range="-0.05 0.15" actuatorgravcomp="true" actuatorfrcrange="-250 250" damping="8.0" frictionloss="0.15" armature="0.01"/>
             <geom type="mesh" mesh="link4" pos="{fmt(gp_link4)}"/>
             <body name="tool" pos="{fmt(body_tool)}" gravcomp="1">
               <inertial pos="0 0 0" mass="0.1" diaginertia="0.001 0.001 0.001"/>
@@ -1502,6 +1503,8 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         self._pdl_motion = None
         self._pdl_log_dir = None
         self._pdl_needs_frame = False
+        self._pdl_scan_clock = None
+        self._current_feedback = FeedbackCurrentModel()
         # SCADA mixin is kept in a separate module; pass the host-owned canvas
         # class explicitly to avoid a circular import back into this file.
         self.ScadaSchemaCanvas = ScadaSchemaCanvas
@@ -2778,6 +2781,7 @@ END Demo"""
         vm = self._pdl_vm
         self._pdl_vm = self._pdl_motion = None
         self._pdl_needs_frame = False
+        self._pdl_scan_clock = None
         if vm is not None:
             vm.logs.close_all()
             trace = vm.logs.telemetry
@@ -2809,6 +2813,7 @@ END Demo"""
             if self._pdl_motion is not None:
                 self._pdl_motion.resume(actual)
             self._pdl_needs_frame = True
+            self._current_feedback.reset()
             self._pdl_console('HOLD → START\n')
             return True
         self._abort_pdl('новый запуск')
@@ -2823,10 +2828,16 @@ END Demo"""
             vm = Machine(program, logs)
             trace = RunTelemetry(logs.directory, program.name, source, float(self.physics.model.opt.timestep))
             logs.telemetry = trace
+            trace.meta.update({"motion_profile":profile_metadata(),
+                               "pdl_scan_period_s":PDL_SCAN_PERIOD_S,
+                               "motion_target_period_s":float(self.physics.model.opt.timestep),
+                               "joint_effort":"qfrc_actuator including J3 gravity compensation"})
             if logs.unavailable_parameters:
                 trace.meta["unavailable_controller_parameters"] = sorted(logs.unavailable_parameters)
             logs.write_observer = trace.record_write
             self._pdl_vm = vm
+            self._pdl_scan_clock = PdlScanClock()
+            self._current_feedback.reset()
             self._pdl_needs_frame = True
             self._trace_counts(trace)
             self._loaded, self._active_rules, self._run_bounds = source,repr(r.rules),bounds
@@ -2847,7 +2858,7 @@ END Demo"""
             self._alarm(f'PDL-001 · {exc}')
             return False
 
-    def _advance_pdl(self, r, scan_dt=SIM_DT, motion_tick=True):
+    def _advance_pdl(self, r, step_dt=SIM_DT, first_in_batch=True):
         vm = self._pdl_vm
         if vm is not None and not (self._physics_enabled and self.physics.available and self.physics.connected):
             msg = 'PDL-003 · MuJoCo недоступен: выполнение и запись фактических данных остановлены'
@@ -2855,7 +2866,7 @@ END Demo"""
             self._on_mode_changed(2)
             self._alarm(msg)
             return
-        if vm is None or (motion_tick and (self._loaded != self._source(r) or repr(r.rules) != self._active_rules)):
+        if vm is None or (first_in_batch and (self._loaded != self._source(r) or repr(r.rules) != self._active_rules)):
             self._on_mode_changed(2)
             self.statusBar().showMessage('Программа или правила изменены. Требуется START')
             return
@@ -2873,9 +2884,9 @@ END Demo"""
             self._pdl_motion = Motion(actual,q,move.speed,move.linear)
             self._event(f'PDL · строка {move.line} · MOVE {q} · {move.speed:g}%')
         try:
-            if self._pdl_motion is not None and motion_tick:
+            if self._pdl_motion is not None:
                 target, done = self._pdl_motion.update(
-                    actual,SIM_DT,self.gen_ovr_slider.value(),AXIS_SPEEDS,self._xyz,
+                    actual,step_dt,self.gen_ovr_slider.value(),AXIS_SPEEDS,self._xyz,
                     lambda xyz:self._cart(xyz,'PDL LIN'))
                 for joint,value in zip(r.joints,target):
                     joint['target'] = value
@@ -2884,6 +2895,9 @@ END Demo"""
                     if self.single_step.isChecked():
                         self._pendant_hold()
                         return
+            scan_dt = self._pdl_scan_clock.consume(snapshot.time_s)
+            if scan_dt is None:
+                return
             vm.tick(scan_dt,snapshot,self._pdl_motion is not None,submit)
             r.cycle_progress = min(99.,100*vm.pc/max(1,len(vm.program.code)))
             if vm.finished:
@@ -3835,9 +3849,19 @@ END Demo"""
         return singular_wps
 
 
-    def _apply_physics_feedback(self, r, positions, velocities):
+    def _apply_physics_feedback(self, r, positions, velocities, dt_s=SIM_DT):
         if len(positions) != 4 or len(velocities) != 4 or len(r.joints) != 4:
             raise ValueError('нет полного кадра четырёх осей')
+        # Joint-side generalized actuator force also includes J3's modeled
+        # active gravity compensation (unlike actuator_force).
+        efforts = tuple(float(self.physics.data.qfrc_actuator[d])
+                        for d in self.physics.joint_dof_addrs)
+        accelerations = tuple(float(self.physics.data.qacc[d])
+                              for d in self.physics.joint_dof_addrs)
+        currents = self._current_feedback.update(
+            position=positions,velocity=velocities,acceleration=accelerations,
+            efforts=efforts,effort_limits=self.physics.MOTOR_FORCES,
+            rated_currents=tuple(MOTORS[i][1] for i in range(4)),dt=dt_s)
         signed_velocities = []
         for i,j in enumerate(r.joints):
             raw = float(positions[i])*1000. if j['kind']=='lin' else math.degrees(positions[i])
@@ -3848,8 +3872,8 @@ END Demo"""
             j['travel'] = j.get('travel',0.) + abs(position-j['angle'])
             j['angle'] = position
             axis = r.r1c4_axes[i]
-            effort = float(self.physics.data.actuator_force[i])
-            cur = estimate_current(i,effort,self.physics.MOTOR_FORCES[i],MOTORS[i][1])
+            effort = efforts[i]
+            cur = currents[i]
             axis.update(pos=position,speed=abs(vel),effort=effort,
                         curr=cur.heating_a,curr_signed=cur.signed_a)
             j['load'] = 100*cur.effort_ratio
@@ -3857,9 +3881,7 @@ END Demo"""
         return tuple(signed_velocities)
 
     def _run_pdl_physics(self, r):
-        """One GUI batch, one actual feedback frame and PDL scan per substep.
-        Keep the previous 20 ms motion-command cadence for comparable dynamics.
-        """
+        """One target/feedback per 1 ms step; VM scan every 2 ms of model time."""
         trace = self._pdl_vm.logs.telemetry
         elapsed = 0.
         current_integrals = [0.]*4
@@ -3870,7 +3892,7 @@ END Demo"""
             def advance(dt, first):
                 if self._hold_active or self._pdl_vm is None:
                     return False
-                self._advance_pdl(r,scan_dt=dt,motion_tick=first)
+                self._advance_pdl(r,step_dt=dt,first_in_batch=first)
                 return self._pdl_vm is not None and not self._hold_active
 
             def step():
@@ -3887,7 +3909,7 @@ END Demo"""
                 if not math.isfinite(dt) or dt <= 0:
                     raise ValueError('физическое время MuJoCo не изменилось')
                 vm = self._pdl_vm
-                signed_vel = self._apply_physics_feedback(r,positions,velocities)
+                signed_vel = self._apply_physics_feedback(r,positions,velocities,dt_s=dt)
                 update_motor_temperatures(r.joints,r.r1c4_axes,simulation=True,powered=True,dt_s=dt)
                 elapsed += dt
                 for i,axis in enumerate(r.r1c4_axes):
@@ -4003,9 +4025,18 @@ END Demo"""
             positions, velocities = self.physics.step(self.physics.PHYSICS_SUBSTEPS)
             self._apply_physics_feedback(r,positions,velocities)
         else:
-            for j,axis in zip(r.joints,r.r1c4_axes):
+            self._current_feedback.reset()
+            powered=bool(self.drive.isChecked() and r.r1c4_estop)
+            for i,(j,axis) in enumerate(zip(r.joints,r.r1c4_axes)):
                 j['load']=0.
-                axis.update(pos=j['angle'],speed=0.,curr=IDLE_A if self.drive.isChecked() and r.r1c4_estop else 0.,curr_signed=0.,effort=0.)
+                axis.update(pos=j['angle'],speed=0.,curr=IDLE_A if powered else 0.,curr_signed=0.,effort=0.)
+                if i==2 and powered and self.physics.available and self.physics.connected:
+                    # No new physical step in HOLD: static support estimate at
+                    # the last modeled pose, not claimed as a new sensor frame.
+                    effort=float(self.physics.data.qfrc_gravcomp[self.physics.joint_dof_addrs[i]])
+                    cur=estimate_j3_hold_current(effort,self.physics.MOTOR_FORCES[i],MOTORS[i][1])
+                    axis.update(curr=cur.heating_a,curr_signed=cur.signed_a,effort=effort)
+                    j['load']=100*cur.effort_ratio
         if simulation:
             if not pdl_batch:
                 update_motor_temperatures(

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from motor_current import AXIS_GAINS, IDLE_A, estimate_current
-from pdl_scan import run_pdl_batch
+from pdl_scan import run_pdl_batch, PdlScanClock
 from pdl_runtime import Machine, Motion, RunLogs, Snapshot, parse_program
 from pdl_telemetry import RunTelemetry
 
@@ -55,6 +55,7 @@ class CurrentTests(unittest.TestCase):
             motion=None
             moves=[]
             frame_ready=False
+            clock=PdlScanClock()
             def submit(move):
                 nonlocal motion
                 moves.append(move)
@@ -63,10 +64,12 @@ class CurrentTests(unittest.TestCase):
                 nonlocal target,motion
                 if not frame_ready:
                     return True
-                if motion is not None and first:
-                    target,done=motion.update(actual,.02,100,(450,720,1300,2400),None,None)
+                if motion is not None:
+                    target,done=motion.update(actual,dt,100,(450,720,1300,2400),None,None)
                     if done: motion=None
-                vm.tick(dt,Snapshot(actual,signed),motion is not None,submit)
+                elapsed=clock.consume(trace.time_s)
+                if elapsed is not None:
+                    vm.tick(elapsed,Snapshot(actual,signed,trace.time_s),motion is not None,submit)
                 return not vm.finished
             def step():
                 # Deterministic fake lagging plant, not actual MuJoCo.
@@ -98,7 +101,10 @@ class CurrentTests(unittest.TestCase):
                 rows=list(csv.DictReader(f,skipinitialspace=True))
             self.assertEqual({int(row["Cycle"]) for row in rows},set(range(1,6)))
             counts=[sum(int(r["Cycle"])==i for r in rows) for i in range(1,6)]
-            self.assertTrue(all(500<n<2000 for n in counts),counts)
+            self.assertTrue(all(1200<n<1800 for n in counts),counts)
+            for i in range(1,6):
+                group=[r for r in rows if int(r["Cycle"])==i]
+                self.assertLessEqual(float(group[-1]["J1"]),-89.9)
             self.assertTrue(any(float(r["Curr"])<0 for r in rows))
             with (trace.directory/"simulation_telemetry.csv").open() as f:
                 feedback={r["sample_id"]:r for r in csv.DictReader(f)}

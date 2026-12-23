@@ -43,7 +43,7 @@ class RunTelemetry:
             "program": program_name, "source_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
             "start_utc": datetime.now(timezone.utc).isoformat(),
             "source": "MuJoCo simulation, not physical robot",
-            "current": "current_est_A is nonnegative heat/power proxy; current_signed_est_A is signed PDL torque-current proxy",
+            "current": "current_est_A is nonnegative heat/power proxy; current_signed_est_A is signed PDL hybrid kinematics/effort estimate",
             "current_model": model_metadata(),
             "schema_version": 2,
             "temperature": "thermal model estimate, not sensor",

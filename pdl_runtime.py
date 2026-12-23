@@ -5,6 +5,7 @@ import math
 import operator
 import re
 import tempfile
+from motion_profile import nominal_duration, blend_fraction, START_LAG_S
 
 
 class PdlError(ValueError):
@@ -706,14 +707,28 @@ class Motion:
     linear: bool
     fraction: float = 0.
     settle: float = 0.
+    lag_elapsed: float = 0.
 
     def resume(self, actual):
-        self.origin, self.fraction, self.settle = tuple(actual), 0., 0.
+        self.origin, self.fraction, self.settle, self.lag_elapsed = tuple(actual), 0., 0., 0.
 
     def update(self, actual, dt, override, limits, xyz, cart):
-        duration = max(.25, 1.5*max(abs(a-b)/v for a,b,v in zip(self.origin,self.goal,limits)))
-        self.fraction = min(1., self.fraction+dt*override/100*self.speed/100/duration)
-        t = self.fraction**2*(3-2*self.fraction)
+        if not math.isfinite(dt) or dt <= 0 or not 0 <= override <= 100:
+            raise PdlError("некорректный период или override движения")
+        duration = nominal_duration(self.origin, self.goal, limits)
+        # Dispatch delay is separate from movement progress and uses active
+        # physical time. No delay for an already reached unchanged goal.
+        if self.origin != self.goal and self.lag_elapsed < START_LAG_S:
+            lag_step = min(dt, START_LAG_S-self.lag_elapsed)
+            self.lag_elapsed += lag_step
+            dt_progress = dt-lag_step
+        else:
+            dt_progress = dt
+        if self.origin == self.goal:
+            self.fraction = 1.
+        else:
+            self.fraction = min(1., self.fraction+dt_progress*override/100*self.speed/100/duration)
+        t = blend_fraction(self.fraction)
         def interp(a,b):
             return tuple(x+(y-x)*t for x,y in zip(a,b))
         target = interp(self.origin,self.goal)
