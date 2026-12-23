@@ -80,6 +80,7 @@ from control_runtime import (CommandArbiter, OperatingMode, Ros2ReadOnlyWorker,
                              MOCK_STATE_TOPIC, state_topic_from_environment)
 from scada_system import ScadaSystemMixin, MOTORS
 from motor_thermal import AMBIENT_C, update_motor_temperatures
+from pdl_runtime import Machine, Motion, PdlError, Position, RunLogs, Snapshot, parse_program
 from graph_export import save_png
 from diagnostics import build_diagnostics, update_axes
 from scada_panel import ScadaSchemaCanvas
@@ -1494,6 +1495,9 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
             raise RuntimeError('Для запуска необходимы MuJoCo и STL в public/models/rebel_s6/meshes')
         self._physics_enabled = True
         self._plan = []
+        self._pdl_vm = None
+        self._pdl_motion = None
+        self._pdl_log_dir = None
         # SCADA mixin is kept in a separate module; pass the host-owned canvas
         # class explicitly to avoid a circular import back into this file.
         self.ScadaSchemaCanvas = ScadaSchemaCanvas
@@ -1849,6 +1853,8 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         info='Привод выключен' if not self.drive.isChecked() else 'Привод включён'
         if not self.drive.isEnabled():
             info='E-STOP · сброс на основном пульте'
+        elif not manual and self._pdl_vm is not None:
+            info+=f'    /    PDL · строка {self._pdl_vm.line}'
         elif not manual and self._plan:
             info+=f'    /    Шаг {self._step+1} из {len(self._plan)}'
         self.ov_info.setText(info+f'   ·   GenOVR {self.gen_ovr_slider.value()} %')
@@ -2071,6 +2077,13 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
                 (self.pdl2_editor if source==1 else self.energy_code_edit).toPlainText())
             return [(*q,v) for q,v,lin in plan if q], 'Движения без задержек DELAY'
         except (SyntaxError,ValueError) as exc:
+            if source:
+                try:
+                    parse_program((self.pdl2_editor if source==1 else self.energy_code_edit).toPlainText())
+                except (SyntaxError,RecursionError):
+                    pass
+                else:
+                    return [], 'Динамическая PDL: прогноз по статическому плану недоступен. Используйте фактический монитор Simulation.'
             return [],str(exc)
 
     def _calculate_energy_forecast(self):
@@ -2401,6 +2414,10 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         cdl_top.addWidget(b_save)
         b_load = QPushButton('📂 Открыть .pdl/.txt'); b_load.clicked.connect(self._pdl2_load)
         cdl_top.addWidget(b_load)
+        b_logs = QPushButton('Логи PDL')
+        b_logs.clicked.connect(self._open_pdl_logs)
+        b_stop = QPushButton('STOP PDL')
+        b_stop.clicked.connect(self._stop_pdl)
         cdl.addLayout(cdl_top)
         self.pdl2_editor = QTextEdit()
         self.pdl2_editor.setAcceptRichText(False)
@@ -2415,6 +2432,11 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         self.pdl2_console.setMaximumHeight(120)
         self.pdl2_console.setPlaceholderText('Консоль winR1C-4 — вывод эмуляции запуска программы...')
         cdl.addWidget(self.pdl2_console)
+        log_controls = QHBoxLayout()
+        log_controls.addWidget(b_stop)
+        log_controls.addStretch()
+        log_controls.addWidget(b_logs)
+        cdl.addLayout(log_controls)
         self.pdl2_editor.textChanged.connect(self._pdl2_emulate_run)
         self.traj_tabs.addTab(tab_code, '💻 Код PDL')
 
@@ -2671,21 +2693,128 @@ BEGIN
 END Demo"""
 
     def _pdl2_emulate_run(self):
-        try:
-            plan = self._compile(self.pdl2_editor.toPlainText())
-            self._preflight(self.get_current_robot(),plan)
-            msg=f'Проверено команд: {len(plan)}. Для запуска нажмите START · PDL.'
-        except SyntaxError as exc:
-            msg = 'Синтаксис PDL-2 · '+str(exc)
-        except ValueError as exc:
-            msg = str(exc)
-        if self.sender() is self.pdl2_editor and self.mode_combo.currentIndex()==2 and self._plan:
-            self._on_mode_changed(2)
+        if self.sender() is self.pdl2_editor and self._pdl_vm is not None:
+            self._stop_pdl()
             self._event('Редактирование остановило выполнение PDL','WARN')
+        try:
+            program = parse_program(self.pdl2_editor.toPlainText())
+            msg = f'Проверен синтаксис {program.name}: {len(program.code)} инструкций. START · PDL для запуска. Цели MOVE проверяются при выполнении.'
+            try:
+                plan = self._compile(self.pdl2_editor.toPlainText())
+                self._preflight(self.get_current_robot(),plan)
+            except SyntaxError:
+                msg += ' Динамическая программа: статический предпросмотр недоступен.'
+            except ValueError as exc:
+                msg += ' Статическая проверка пути: '+str(exc)
+        except (SyntaxError, RecursionError) as exc:
+            msg = 'Синтаксис PDL-2 · '+str(exc)
         if isinstance(self.sender(),QPushButton):
-            self._event('Проверка PDL · '+msg,'INFO' if msg.startswith('Проверено') else 'ERROR')
-        self.pdl2_console.setPlainText(msg)
+            self._event('Проверка PDL · '+msg,'INFO' if msg.startswith('Проверен') else 'ERROR')
+        if self._pdl_vm is not None:
+            self._pdl_console(msg+'\n')
+        else:
+            self.pdl2_console.setPlainText(msg)
         self.traj_canvas.update()
+
+    def _pdl_console(self, text):
+        cursor = self.pdl2_console.textCursor()
+        cursor.movePosition(cursor.End)
+        cursor.insertText(str(text))
+        self.pdl2_console.setTextCursor(cursor)
+        self.pdl2_console.ensureCursorVisible()
+
+    def _open_pdl_logs(self):
+        from PyQt5.QtCore import QUrl
+        from PyQt5.QtGui import QDesktopServices
+        if self._pdl_log_dir is None:
+            self.statusBar().showMessage('Запустите PDL в Simulation: папка логов создаётся на каждый запуск.')
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._pdl_log_dir))):
+            self.statusBar().showMessage(str(self._pdl_log_dir))
+
+    def _abort_pdl(self, reason='STOP'):
+        vm = self._pdl_vm
+        self._pdl_vm = self._pdl_motion = None
+        if vm is not None:
+            vm.logs.close_all()
+            self._pdl_console(f'\nPDL · {reason} · логи: {vm.logs.directory}\n')
+
+    def _stop_pdl(self):
+        if self._runtime_mode is not OperatingMode.SIMULATION or self.mode_combo.currentIndex() != 2:
+            return
+        self._on_mode_changed(2)
+        self.statusBar().showMessage('PDL остановлена. Новый запуск по START')
+
+    def _start_pdl(self, r):
+        source = self._source(r)
+        actual = tuple(j['angle'] for j in r.joints)
+        if self._pdl_vm is not None and source == self._loaded and repr(r.rules) == self._active_rules:
+            if self._pdl_motion is not None:
+                self._pdl_motion.resume(actual)
+            self._pdl_console('HOLD → START\n')
+            return True
+        self._abort_pdl('новый запуск')
+        logs = None
+        try:
+            program = parse_program(source)
+            bounds = parse_rules(r.rules)
+            root = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))/'RebelS6'/'pdl_logs'
+            logs = RunLogs(root, self._pdl_console)
+            vm = Machine(program, logs)
+            self._pdl_vm = vm
+            self._pdl_log_dir = logs.directory
+            self._loaded, self._active_rules, self._run_bounds = source,repr(r.rules),bounds
+            self._previous_xy = self._xyz(actual)[:2]
+            self._plan = []
+            r.cycle_progress = 0.
+            self.pdl2_console.setPlainText(f'PDL · {program.name} · Simulation (не реальный робот)\nЛоги: {logs.directory}\n')
+            return True
+        except (SyntaxError, ValueError, OSError, ArithmeticError, RecursionError) as exc:
+            if logs is not None:
+                logs.close_all()
+            self.pdl2_console.setPlainText(f'PDL-001 · {exc}')
+            self._alarm(f'PDL-001 · {exc}')
+            return False
+
+    def _advance_pdl(self, r):
+        vm = self._pdl_vm
+        if vm is None or self._loaded != self._source(r) or repr(r.rules) != self._active_rules:
+            self._on_mode_changed(2)
+            self.statusBar().showMessage('Программа или правила изменены. Требуется START')
+            return
+        actual = tuple(j['angle'] for j in r.joints)
+        snapshot = Snapshot(actual, tuple(ax['curr'] for ax in r.r1c4_axes))
+        def submit(move):
+            line = f'PDL строка {move.line}'
+            q = self._cart(move.goal.xyz,line) if isinstance(move.goal,Position) else self._checked(move.goal,line)
+            self._preflight(r,[(q,move.speed,move.linear)])
+            self._pdl_motion = Motion(actual,q,move.speed,move.linear)
+            self._event(f'PDL · строка {move.line} · MOVE {q} · {move.speed:g}%')
+        try:
+            if self._pdl_motion is not None:
+                target, done = self._pdl_motion.update(
+                    actual,SIM_DT,self.gen_ovr_slider.value(),AXIS_SPEEDS,self._xyz,
+                    lambda xyz:self._cart(xyz,'PDL LIN'))
+                for joint,value in zip(r.joints,target):
+                    joint['target'] = value
+                if done:
+                    self._pdl_motion = None
+                    if self.single_step.isChecked():
+                        self._pendant_hold()
+                        return
+            vm.tick(SIM_DT,snapshot,self._pdl_motion is not None,submit)
+            r.cycle_progress = min(99.,100*vm.pc/max(1,len(vm.program.code)))
+            if vm.finished:
+                r.cycles_done += 1
+                r.cycle_time_avg += (vm.elapsed-r.cycle_time_avg)/r.cycles_done
+                r.cycle_progress = 100.
+                self._abort_pdl(f'завершена за {vm.elapsed:.2f} с симуляции')
+                self._on_mode_changed(2)
+                self.statusBar().showMessage('PDL завершена. Логи PDL — открыть папку')
+        except (ValueError, ArithmeticError, OSError, RecursionError) as exc:
+            self._abort_pdl(str(exc))
+            self._on_mode_changed(2)
+            self._alarm(f'PDL-002 · {exc}')
 
     def _alarm(self,msg):
         r = self.get_current_robot()
@@ -2709,6 +2838,7 @@ END Demo"""
         if not r or self._runtime_mode is not OperatingMode.SIMULATION:
             return
         self._freeze(r)
+        self._abort_pdl()
         self._plan = []
         self._manual_mode = idx==0
         self._traj_mode = idx!=0
@@ -2733,9 +2863,9 @@ END Demo"""
             self._event(msg,'WARN')
             return
         self.mode_combo.setCurrentIndex(2)
-        self._pdl2_emulate_run()
         self._pendant_start()
-        self.pdl2_console.setPlainText('Выполнение PDL' if not self._hold_active else self.statusBar().currentMessage())
+        if self._pdl_vm is None and self._hold_active:
+            self._pdl_console('\n'+self.statusBar().currentMessage()+'\n')
 
 
     def _points(self,r):
@@ -2759,11 +2889,14 @@ END Demo"""
             return
         if not self._hold_active:
             return
-        if self._traj_mode:
+        if self._traj_mode and self.mode_combo.currentIndex()==2:
+            if not self._start_pdl(r):
+                return
+        elif self._traj_mode:
             source = self._source(r)
             if not self._plan or source != self._loaded or repr(r.rules)!=self._active_rules:
                 try:
-                    plan = self._compile(source) if self.mode_combo.currentIndex()==2 else self._points(r)
+                    plan = self._points(r)
                     self._preflight(r,plan,self.mode_combo.currentIndex()==1)
                     self._active_rules=repr(r.rules)
                     self._run_bounds=parse_rules(r.rules)
@@ -2796,6 +2929,9 @@ END Demo"""
             self._event('HOLD · продолжение по START')
 
     def _advance(self,r):
+        if self.mode_combo.currentIndex()==2:
+            self._advance_pdl(r)
+            return
         if not self._plan or self._loaded != self._source(r) or repr(r.rules)!=self._active_rules:
             self._on_mode_changed(self.mode_combo.currentIndex())
             self._event('Изменились правила или траектория. Требуется START','WARN')
@@ -3106,6 +3242,7 @@ END Demo"""
         if self._runtime_mode is OperatingMode.SIMULATION and idx:
             self._sim_pose=[j['angle'] for j in r.joints]
             self._freeze(r)
+            self._abort_pdl('смена режима Simulation')
             self._plan=[]
         self._fresh=False
         self._delay_count=[0]*4
@@ -3328,6 +3465,7 @@ END Demo"""
         self.control_arbiter.set_estop(True)
         self._freeze(r)
         self.drive.setChecked(False)
+        self._abort_pdl('E-STOP')
         self._plan = []
         self._alarm('SIM-001 · E-STOP')
         r.status = 'E-STOP АКТИВЕН'
@@ -3737,12 +3875,13 @@ END Demo"""
         r.tcp['z'] = r.joints[2]['angle'] if len(r.joints) > 2 else 0
 
 
-        if simulation and self._traj_mode and self._plan and not self._hold_active:
+        if simulation and self._traj_mode and (self._plan or self._pdl_vm is not None) and not self._hold_active:
             xy=(r.tcp['x'],r.tcp['y'])
             try:
                 check_segment(self._run_bounds,self._previous_xy,xy,r.joints[1]['angle'],0,0,'Фактический TCP')
             except ValueError as exc:
                 self._pendant_hold()
+                self._abort_pdl(str(exc))
                 self._plan=[]
                 self._alarm(str(exc))
             self._previous_xy=xy
@@ -3876,6 +4015,7 @@ END Demo"""
 
     def closeEvent(self,event):
         self.sim_timer.stop()
+        self._abort_pdl('закрытие приложения')
         self.ros_state_worker.stop()
         for handler in list(self.logger.handlers):
             self.logger.removeHandler(handler)
