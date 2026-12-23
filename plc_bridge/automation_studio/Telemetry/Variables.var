@@ -1,0 +1,35 @@
+VAR
+    (* Operator configuration, local to this diagnostic task. *)
+    tel_enable : BOOL := FALSE;
+    tel_reset_fault : BOOL := FALSE;
+    tel_session : UDINT := 0;
+    tel_period_cycles : UINT := 0;
+    tel_source_ip : STRING[15];
+    tel_target_ip : STRING[15];
+
+    (* Read-only diagnostic state; do not force or edit. *)
+    tel_state : UINT := 0;
+    tel_error_stage : UINT := 0;
+    tel_error_code : UINT := 0;
+    tel_close_error : UINT := 0;
+    tel_busy_cycles : UDINT := 0;
+    tel_sent_count : UDINT := 0;
+    tel_last_flags : USINT := 0;
+    tel_sequence : UDINT := 0;
+    tel_last_session : UDINT := 0;
+
+    (* Internal operation state. *)
+    tel_active_session : UDINT;
+    tel_active_period : UINT;
+    tel_active_source : STRING[15];
+    tel_active_target : STRING[15];
+    tel_socket_ident : UDINT;
+    tel_countdown : UINT;
+    tel_stop : BOOL;
+    tel_open_started : BOOL;
+    tel_send_started : BOOL;
+    tel_packet : ARRAY[0..31] OF USINT;
+    tel_open_fb : UdpOpen;
+    tel_send_fb : UdpSend;
+    tel_close_fb : UdpClose;
+END_VAR

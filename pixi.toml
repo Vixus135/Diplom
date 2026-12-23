@@ -102,6 +102,7 @@ ros2-state-test = "python -m unittest discover -s tests -p test_joint_state_cont
 ros2-udp-bridge = "python comau_udp_bridge.py"
 ros2-udp-mock = "python comau_udp_mock.py"
 ros2-udp-test = "python -m unittest discover -s tests -p test_udp_telemetry.py"
+ros2-plc-sender-test = "python -m unittest discover -s tests -p test_plc_telemetry_sender.py"
 topics = "ros2 topic list"
 nodes = "ros2 node list"
 

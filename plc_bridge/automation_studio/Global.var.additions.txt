@@ -1,0 +1,4 @@
+(* Insert these declarations INSIDE the existing VAR ... END_VAR block
+ * of Logical/Global.var. Never replace the file. *)
+    comau_link_ok : BOOL := FALSE; (* map read-only IF3 LinkOk *)
+    comau_module_ok : BOOL := FALSE; (* map read-only node ST146 ModuleOk *)
