@@ -82,6 +82,8 @@ from scada_system import ScadaSystemMixin, MOTORS
 from motor_thermal import AMBIENT_C, update_motor_temperatures
 from pdl_runtime import Machine, Motion, PdlError, Position, RunLogs, Snapshot, parse_program
 from pdl_telemetry import RunTelemetry
+from motor_current import estimate_current, IDLE_A
+from pdl_scan import run_pdl_batch
 from graph_export import save_png
 from diagnostics import build_diagnostics, update_axes
 from scada_panel import ScadaSchemaCanvas
@@ -2018,7 +2020,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         self.energy_history = []
         self._update_energy_monitor(self.get_current_robot(), 0.0)
 
-    def _update_energy_monitor(self, r, dt=0.02):
+    def _update_energy_monitor(self, r, dt=0.02, integrated_currents=None):
         """Интегрировать расчётную электрическую мощность по данным осей."""
         if r is None or not hasattr(self, 'energy_monitor_labels'):
             return
@@ -2029,11 +2031,11 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
             power = max(0.0, voltage * max(0.0, current))
             axis_power.append(power)
             if dt > 0:
-                self.energy_axis_wh[i] += power * dt / 3600.0
+                self.energy_axis_wh[i] += (voltage*integrated_currents[i] if integrated_currents is not None else power*dt) / 3600.0
         aux_power = 36.0
         total_power = sum(axis_power) + aux_power
         if dt > 0:
-            self.energy_total_wh += total_power * dt / 3600.0
+            self.energy_total_wh += (voltage*sum(integrated_currents)+aux_power*dt if integrated_currents is not None else total_power*dt) / 3600.0
         self.energy_peak_w = max(self.energy_peak_w, total_power)
         self.energy_history.append((self.sim_t, total_power))
         self.energy_history = self.energy_history[-1500:]
@@ -2819,7 +2821,7 @@ END Demo"""
             logs = RunLogs(root, self._pdl_console)
             self._pdl_log_dir = logs.directory
             vm = Machine(program, logs)
-            trace = RunTelemetry(logs.directory, program.name, source, SIM_DT)
+            trace = RunTelemetry(logs.directory, program.name, source, float(self.physics.model.opt.timestep))
             logs.telemetry = trace
             logs.write_observer = trace.record_write
             self._pdl_vm = vm
@@ -2843,7 +2845,7 @@ END Demo"""
             self._alarm(f'PDL-001 · {exc}')
             return False
 
-    def _advance_pdl(self, r):
+    def _advance_pdl(self, r, scan_dt=SIM_DT, motion_tick=True):
         vm = self._pdl_vm
         if vm is not None and not (self._physics_enabled and self.physics.available and self.physics.connected):
             msg = 'PDL-003 · MuJoCo недоступен: выполнение и запись фактических данных остановлены'
@@ -2851,7 +2853,7 @@ END Demo"""
             self._on_mode_changed(2)
             self._alarm(msg)
             return
-        if vm is None or self._loaded != self._source(r) or repr(r.rules) != self._active_rules:
+        if vm is None or (motion_tick and (self._loaded != self._source(r) or repr(r.rules) != self._active_rules)):
             self._on_mode_changed(2)
             self.statusBar().showMessage('Программа или правила изменены. Требуется START')
             return
@@ -2860,7 +2862,7 @@ END Demo"""
         if self._pdl_needs_frame:
             return
         actual = tuple(j['angle'] for j in r.joints)
-        snapshot = Snapshot(actual, tuple(ax['curr'] for ax in r.r1c4_axes))
+        snapshot = Snapshot(actual, tuple(ax['curr_signed'] for ax in r.r1c4_axes))
         def submit(move):
             line = f'PDL строка {move.line}'
             q = self._cart(move.goal.xyz,line) if isinstance(move.goal,Position) else self._checked(move.goal,line)
@@ -2868,7 +2870,7 @@ END Demo"""
             self._pdl_motion = Motion(actual,q,move.speed,move.linear)
             self._event(f'PDL · строка {move.line} · MOVE {q} · {move.speed:g}%')
         try:
-            if self._pdl_motion is not None:
+            if self._pdl_motion is not None and motion_tick:
                 target, done = self._pdl_motion.update(
                     actual,SIM_DT,self.gen_ovr_slider.value(),AXIS_SPEEDS,self._xyz,
                     lambda xyz:self._cart(xyz,'PDL LIN'))
@@ -2879,7 +2881,7 @@ END Demo"""
                     if self.single_step.isChecked():
                         self._pendant_hold()
                         return
-            vm.tick(SIM_DT,snapshot,self._pdl_motion is not None,submit)
+            vm.tick(scan_dt,snapshot,self._pdl_motion is not None,submit)
             r.cycle_progress = min(99.,100*vm.pc/max(1,len(vm.program.code)))
             if vm.finished:
                 r.cycles_done += 1
@@ -3274,7 +3276,8 @@ END Demo"""
         axis_grp = QGroupBox('Данные осей и приводов (PDL2 переменные)')
         axis_lay = QVBoxLayout(axis_grp)
         self.axis_table = QTableWidget(0, 5)
-        self.axis_table.setHorizontalHeaderLabels(['Ось', 'Позиция (°/мм)', 'Скорость', 'Ток (А)', 'Темп (°C)'])
+        self.axis_table.setHorizontalHeaderLabels(['Ось', 'Позиция (°/мм)', 'Скорость', 'Ток со знаком (А)', 'Темп (°C)'])
+        self.axis_table.horizontalHeaderItem(3).setToolTip('Оценка знакового тока по усилию актуатора (PDL). Энергетический/тепловой монитор использует неотрицательный модуль.')
         self.axis_table.horizontalHeaderItem(4).setToolTip('Расчётная температура обмоток в симуляции; не показание датчика. В режиме ROS 2 — нет данных.')
         self.axis_table.verticalHeader().setVisible(False)
         self.axis_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -3829,6 +3832,91 @@ END Demo"""
         return singular_wps
 
 
+    def _apply_physics_feedback(self, r, positions, velocities):
+        if len(positions) != 4 or len(velocities) != 4 or len(r.joints) != 4:
+            raise ValueError('нет полного кадра четырёх осей')
+        signed_velocities = []
+        for i,j in enumerate(r.joints):
+            raw = float(positions[i])*1000. if j['kind']=='lin' else math.degrees(positions[i])
+            vel = float(velocities[i])*1000. if j['kind']=='lin' else math.degrees(velocities[i])
+            if not math.isfinite(raw) or not math.isfinite(vel):
+                raise ValueError('нечисловая позиция или скорость MuJoCo')
+            position = max(j['min'], min(j['max'], raw))
+            j['travel'] = j.get('travel',0.) + abs(position-j['angle'])
+            j['angle'] = position
+            axis = r.r1c4_axes[i]
+            effort = float(self.physics.data.actuator_force[i])
+            cur = estimate_current(i,effort,self.physics.MOTOR_FORCES[i],MOTORS[i][1])
+            axis.update(pos=position,speed=abs(vel),effort=effort,
+                        curr=cur.heating_a,curr_signed=cur.signed_a)
+            j['load'] = 100*cur.effort_ratio
+            signed_velocities.append(vel)
+        return tuple(signed_velocities)
+
+    def _run_pdl_physics(self, r):
+        """One GUI batch, one actual feedback frame and PDL scan per substep.
+        Keep the previous 20 ms motion-command cadence for comparable dynamics.
+        """
+        trace = self._pdl_vm.logs.telemetry
+        elapsed = 0.
+        current_integrals = [0.]*4
+        try:
+            if not (self._physics_enabled and self.physics.available and self.physics.connected):
+                raise ValueError('MuJoCo недоступен')
+            step_dt = float(self.physics.model.opt.timestep)
+            def advance(dt, first):
+                if self._hold_active or self._pdl_vm is None:
+                    return False
+                self._advance_pdl(r,scan_dt=dt,motion_tick=first)
+                return self._pdl_vm is not None and not self._hold_active
+
+            def step():
+                before = float(self.physics.data.time)
+                self.physics.set_target_positions([
+                    j.get('target',j['angle'])/1000. if j['kind']=='lin'
+                    else math.radians(j.get('target',j['angle'])) for j in r.joints])
+                positions,velocities = self.physics.step(1)
+                return float(self.physics.data.time)-before,positions,velocities
+
+            def record(frame):
+                nonlocal elapsed
+                dt,positions,velocities = frame
+                if not math.isfinite(dt) or dt <= 0:
+                    raise ValueError('физическое время MuJoCo не изменилось')
+                vm = self._pdl_vm
+                signed_vel = self._apply_physics_feedback(r,positions,velocities)
+                update_motor_temperatures(r.joints,r.r1c4_axes,simulation=True,powered=True,dt_s=dt)
+                elapsed += dt
+                for i,axis in enumerate(r.r1c4_axes):
+                    current_integrals[i] += axis['curr']*dt
+                if self._pdl_needs_frame:
+                    phase = 'initial_feedback' if trace.samples == 0 else 'resume_feedback'
+                else:
+                    phase = ('move_blocking' if vm.wait_motion else 'move_advance') if self._pdl_motion is not None else ('delay' if vm.wait > 0 else 'run')
+                trace.record_step(dt=dt,actual=tuple(j['angle'] for j in r.joints),
+                    target=tuple(j.get('target',j['angle']) for j in r.joints),
+                    velocity=signed_vel,current=tuple(ax['curr'] for ax in r.r1c4_axes),
+                    signed_current=tuple(ax['curr_signed'] for ax in r.r1c4_axes),
+                    effort=tuple(ax['effort'] for ax in r.r1c4_axes),
+                    temperature=tuple(j['temp'] for j in r.joints),
+                    cycle=vm.values.get('CYCLE_COUNT'),pdl_sample=vm.values.get('SAMPLE_COUNT'),
+                    line=vm.line,phase=phase,gen_override=self.gen_ovr_slider.value(),
+                    program_override=vm.values['$PROG_SPD_OVR'])
+                self._pdl_needs_frame = False
+                xy = self._xyz(tuple(j['angle'] for j in r.joints))[:2]
+                check_segment(self._run_bounds,self._previous_xy,xy,r.joints[1]['angle'],0,0,'Фактический TCP')
+                self._previous_xy = xy
+                return True
+
+            run_pdl_batch(self.physics.PHYSICS_SUBSTEPS,step_dt,advance,step,record)
+            self._trace_counts(trace)
+        except (OSError,ValueError,TypeError,RuntimeError,ArithmeticError) as exc:
+            msg = f'PDL-004 · физика/запись телеметрии: {exc}'
+            self._abort_pdl(msg)
+            self._on_mode_changed(2)
+            self._alarm(msg)
+        return elapsed,current_integrals
+
     def sim_tick(self):
         r = self.get_current_robot()
         if r is None: return
@@ -3856,11 +3944,12 @@ END Demo"""
         self.sim_t += 0.06 * speed * 4 * 0.25
         t = self.sim_t
 
+        pdl_batch = bool(simulation and motion_enabled and self._traj_mode and self._pdl_vm is not None)
         if real_read_only or live_sync:
             pass
         elif not motion_enabled:
             pass
-        elif self._traj_mode:
+        elif self._traj_mode and not pdl_batch:
             self._advance(r)
             motion_enabled = not self._hold_active
 
@@ -3889,14 +3978,13 @@ END Demo"""
                 and max(target_delta, default=0.0) < 0.05)
         )
 
-        # Only a successfully executed MuJoCo step is eligible for a physics log.
-        pdl_physics_dt = None
-        pdl_signed_velocity = None
-        # 2. Если включена физика MuJoCo — пропускаем целевые углы через физический движок
-        if real_read_only or live_sync:
-            # Never synthesize drive current, temperature, load or pneumatic
-            # state over a real-robot feedback mode.
+        # PDL: 20 one-millisecond physics frames per GUI batch. Other modes
+        # retain their original single 20 ms physics batch.
+        pdl_elapsed, pdl_integrated_currents = 0., None
+        if not simulation:
             pass
+        elif pdl_batch:
+            pdl_elapsed,pdl_integrated_currents = self._run_pdl_physics(r)
         elif motion_enabled and self._physics_enabled and self.physics.available and self.physics.connected:
             target_rad = [
                 (j.get('target', j['angle']) / 1000.0 if j['kind'] == 'lin'
@@ -3909,79 +3997,19 @@ END Demo"""
                     current = self.physics.data.ctrl[i]
                     target_rad[i] = min(current+step,max(current-step,target_rad[i]))
             self.physics.set_target_positions(target_rad)
-            before_physics_time = float(self.physics.data.time)
             positions, velocities = self.physics.step(self.physics.PHYSICS_SUBSTEPS)
-            if self._pdl_vm is not None and len(positions) == len(velocities) == len(r.joints) == 4:
-                pdl_physics_dt = float(self.physics.data.time) - before_physics_time
-                pdl_signed_velocity = tuple(v*1000. if j['kind']=='lin' else math.degrees(v)
-                                            for j,v in zip(r.joints,velocities))
-
-            for i, j in enumerate(r.joints):
-                if i < len(positions):
-                    raw = positions[i] * 1000.0 if j['kind'] == 'lin' else math.degrees(positions[i])
-                    position=max(j['min'],min(j['max'],raw))
-                    j['travel']=j.get('travel',0.)+abs(position-j['angle'])
-                    j['angle']=position
-                    r.r1c4_axes[i]['pos'] = j['angle']
-                    if j['kind'] == 'lin':
-                        r.r1c4_axes[i]['speed'] = abs(velocities[i] * 1000.0)  # м/с → мм/с
-                    else:
-                        r.r1c4_axes[i]['speed'] = abs(math.degrees(velocities[i]))
-                    # Position actuator stores its target in data.ctrl.  The
-                    # actual bounded actuator effort is data.actuator_force.
-                    # This remains a simulation estimate, not live current.
-                    axis=r.r1c4_axes[i]
-                    axis['effort']=float(self.physics.data.actuator_force[i])
-                    ratio=min(1.,abs(axis['effort'])/self.physics.MOTOR_FORCES[i])
-                    axis['curr']=.2+ratio*MOTORS[i][1]
-                    j['load']=100*ratio
+            self._apply_physics_feedback(r,positions,velocities)
         else:
             for j,axis in zip(r.joints,r.r1c4_axes):
                 j['load']=0.
-                axis.update(pos=j['angle'],speed=0.,curr=.2 if self.drive.isChecked() and r.r1c4_estop else 0.,effort=0.)
+                axis.update(pos=j['angle'],speed=0.,curr=IDLE_A if self.drive.isChecked() and r.r1c4_estop else 0.,curr_signed=0.,effort=0.)
         if simulation:
-            # One independent heat balance per motor. Current/velocity above
-            # are simulated, and heat keeps evolving with the drives stopped.
-            # No thermal update at all in either real feedback mode.
-            update_motor_temperatures(
-                r.joints, r.r1c4_axes, simulation=simulation,
-                powered=bool(self.drive.isChecked() and r.r1c4_estop),
-                dt_s=SIM_DT,
-            )
+            if not pdl_batch:
+                update_motor_temperatures(
+                    r.joints, r.r1c4_axes, simulation=True,
+                    powered=bool(self.drive.isChecked() and r.r1c4_estop),dt_s=SIM_DT)
             r.current_a=sum(axis['curr'] for axis in r.r1c4_axes)
             r.vacuum=4.8 if self.drive.isChecked() and r.r1c4_io['GRIPPER_CLOSED'] else 0.
-
-        # Record feedback *after* the actual physics and thermal update. Never
-        # log the synthetic HOLD/disabled or real-robot feedback as MuJoCo.
-        vm = self._pdl_vm
-        if simulation and vm is not None and not self._hold_active and motion_enabled:
-            trace = vm.logs.telemetry
-            if trace is not None:
-                try:
-                    if pdl_physics_dt is None:
-                        raise ValueError('нет полного шага MuJoCo')
-                    if self._pdl_needs_frame:
-                        phase = 'initial_feedback' if trace.samples == 0 else 'resume_feedback'
-                    else:
-                        phase = ('move_blocking' if vm.wait_motion else 'move_advance') if self._pdl_motion is not None else ('delay' if vm.wait > 0 else 'run')
-                    trace.record_step(dt=pdl_physics_dt,
-                        actual=tuple(j['angle'] for j in r.joints),
-                        target=tuple(j.get('target',j['angle']) for j in r.joints),
-                        velocity=pdl_signed_velocity,
-                        current=tuple(ax['curr'] for ax in r.r1c4_axes),
-                        effort=tuple(ax['effort'] for ax in r.r1c4_axes),
-                        temperature=tuple(j['temp'] for j in r.joints),
-                        cycle=vm.values.get('CYCLE_COUNT'), pdl_sample=vm.values.get('SAMPLE_COUNT'),
-                        line=vm.line,phase=phase,gen_override=self.gen_ovr_slider.value(),
-                        program_override=vm.values['$PROG_SPD_OVR'])
-                    self._pdl_needs_frame = False
-                    if trace.samples == 1 or trace.samples % 10 == 0:
-                        self._trace_counts(trace)
-                except (OSError,ValueError,TypeError,RuntimeError) as exc:
-                    msg = f'PDL-004 · запись телеметрии: {exc}'
-                    self._abort_pdl(msg)
-                    self._on_mode_changed(2)
-                    self._alarm(msg)
 
         # 3. Прямая кинематика TCP по фактическим углам j['angle']
         a1 = math.radians(r.joints[0]['angle'])
@@ -3991,7 +4019,7 @@ END Demo"""
         r.tcp['z'] = r.joints[2]['angle'] if len(r.joints) > 2 else 0
 
 
-        if simulation and self._traj_mode and (self._plan or self._pdl_vm is not None) and not self._hold_active:
+        if simulation and not pdl_batch and self._traj_mode and (self._plan or self._pdl_vm is not None) and not self._hold_active:
             xy=(r.tcp['x'],r.tcp['y'])
             try:
                 check_segment(self._run_bounds,self._previous_xy,xy,r.joints[1]['angle'],0,0,'Фактический TCP')
@@ -4004,7 +4032,7 @@ END Demo"""
 
         # Энергия интегрируется независимо от того, открыта ли вкладка.
         if not (real_read_only or live_sync):
-            self._update_energy_monitor(r, 0.02)
+            self._update_energy_monitor(r,pdl_elapsed if pdl_batch else SIM_DT,integrated_currents=pdl_integrated_currents)
 
 
         # Статус R1C-4
@@ -4045,7 +4073,7 @@ END Demo"""
             self.axis_table.setItem(i, 0, QTableWidgetItem(ax['name']))
             self.axis_table.setItem(i, 1, QTableWidgetItem(f"{ax['pos']:+.3f}"))
             self.axis_table.setItem(i, 2, QTableWidgetItem(f"{ax['speed']:.3f}"))
-            self.axis_table.setItem(i, 3, QTableWidgetItem(f"{ax['curr']:.3f}"))
+            self.axis_table.setItem(i, 3, QTableWidgetItem(f"{ax.get('curr_signed',0.):+.3f}"))
             self.axis_table.setItem(i, 4, QTableWidgetItem(f"{ax['temp']:.3f}"))
             if not simulation:
                 for column in (3,4):

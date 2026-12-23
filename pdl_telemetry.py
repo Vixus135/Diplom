@@ -9,6 +9,7 @@ import json
 import math
 from pathlib import Path
 from datetime import datetime, timezone
+from motor_current import model_metadata
 
 AXES = ("J1", "J2", "J3", "J4")
 POS_UNITS = ("deg", "deg", "mm", "deg")
@@ -21,7 +22,7 @@ PHYSICS_FIELDS = [
 for axis, pos, speed, effort in zip(AXES, POS_UNITS, SPEED_UNITS, EFFORT_UNITS):
     PHYSICS_FIELDS += [
         f"{axis}_actual_{pos}", f"{axis}_target_{pos}", f"{axis}_velocity_{speed}",
-        f"{axis}_current_est_A", f"{axis}_effort_{effort}", f"{axis}_temperature_est_C",
+        f"{axis}_current_est_A", f"{axis}_current_signed_est_A", f"{axis}_effort_{effort}", f"{axis}_temperature_est_C",
     ]
 WRITE_FIELDS = [
     "write_id", "physics_sample_id", "simulation_time_s", "pdl_line",
@@ -42,7 +43,9 @@ class RunTelemetry:
             "program": program_name, "source_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
             "start_utc": datetime.now(timezone.utc).isoformat(),
             "source": "MuJoCo simulation, not physical robot",
-            "current": "estimated A from bounded actuator effort, not measured motor current",
+            "current": "current_est_A is nonnegative heat/power proxy; current_signed_est_A is signed PDL torque-current proxy",
+            "current_model": model_metadata(),
+            "schema_version": 2,
             "temperature": "thermal model estimate, not sensor",
             "time_base": "elapsed successful MuJoCo steps; HOLD excluded",
             "nominal_step_s": nominal_dt, "status": "RUNNING",
@@ -68,14 +71,16 @@ class RunTelemetry:
         tmp.replace(path)
 
     def record_step(self, *, dt, actual, target, velocity, current, effort,
-                    temperature, cycle, pdl_sample, line, phase, gen_override,
+                    temperature, signed_current, cycle, pdl_sample, line, phase, gen_override,
                     program_override):
         if self._closed:
             raise RuntimeError("trace closed")
-        groups = [tuple(group) for group in (actual, target, velocity, current, effort, temperature)]
+        groups = [tuple(group) for group in (actual, target, velocity, current, signed_current, effort, temperature)]
         if (not math.isfinite(dt) or dt <= 0 or any(len(group) != 4 for group in groups)
                 or any(not math.isfinite(float(x)) for group in groups for x in group)):
             raise ValueError("нет полного конечного кадра MuJoCo")
+        if self.samples >= 1_000_000:
+            raise ValueError("достигнут лимит телеметрии (1 млн физических кадров)")
         next_id, next_time = self.samples + 1, self.time_s + dt
         row = [next_id, f"{next_time:.9f}", cycle, pdl_sample, line, phase, gen_override, program_override]
         for values in zip(*groups):

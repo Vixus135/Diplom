@@ -48,7 +48,7 @@ class PdlTelemetryTests(unittest.TestCase):
                 v = tuple((a-b)/.02 for a,b in zip(actual,previous))
                 current = tuple(.2+abs(x)*.002 for x in v)
                 trace.record_step(dt=.02, actual=actual, target=target,velocity=v,
-                    current=current,effort=(0.,)*4,temperature=(25.,)*4,
+                    current=tuple(abs(x) for x in current),signed_current=current,effort=(0.,)*4,temperature=(25.,)*4,
                     cycle=vm.values.get("CYCLE_COUNT"),pdl_sample=vm.values.get("SAMPLE_COUNT"),
                     line=vm.line,phase="test",gen_override=100,program_override=80)
             self.assertTrue(vm.finished)
@@ -70,7 +70,7 @@ class PdlTelemetryTests(unittest.TestCase):
                 self.assertEqual(write["pdl_sample_count"],count)
                 self.assertEqual(write["simulation_time_s"],physics["simulation_time_s"])
                 self.assertAlmostEqual(float(j1),float(physics["J1_actual_deg"]),places=8)
-                self.assertAlmostEqual(float(curr),float(physics["J1_current_est_A"]),places=8)
+                self.assertAlmostEqual(float(curr),float(physics["J1_current_signed_est_A"]),places=8)
             self.assertTrue(any(float(r["J1_actual_deg"]) != float(r["J1_target_deg"]) for r in samples))
             self.assertTrue(any(float(r["J1_velocity_deg_s"]) < 0 for r in samples))
             status = json.loads((trace.directory/"run.json").read_text())
@@ -105,7 +105,7 @@ class PdlTelemetryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             trace = RunTelemetry(root,"P","source",.02)
             args=dict(dt=.02,actual=(1.,2.,3.,4.),target=(0.,)*4,velocity=(0.,)*4,
-                      current=(.2,)*4,effort=(0.,)*4,temperature=(25.,)*4,cycle=None,
+                      current=(.2,)*4,signed_current=(0.,)*4,effort=(0.,)*4,temperature=(25.,)*4,cycle=None,
                       pdl_sample=None,line=1,phase="run",gen_override=50,program_override=80)
             trace.record_step(**args)
             with self.assertRaises(ValueError):
