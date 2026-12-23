@@ -19,7 +19,32 @@ BIN = {"=": operator.eq, "<>": operator.ne, "<": operator.lt, ">": operator.gt,
        "<=": operator.le, ">=": operator.ge, "+": operator.add, "-": operator.sub,
        "*": operator.mul, "/": operator.truediv, "MOD": operator.mod}
 TYPES = {"INTEGER", "REAL", "BOOLEAN", "JOINTPOS", "POSITION", "STRING"}
-BUILTINS = {"TRUE", "FALSE", "NL", "$CNFG_CARE", "$PROG_SPD_OVR", "$CRNT_DATA"}
+# Only the explicit diagnostic subset of the controller parameter arrays.
+# These are supported index ranges for Simulation, NOT controller dimensions.
+STATIC_SCALARS = {"$IPERIOD", "$DYN_GAIN", "$TOOL_MASS"}
+STATIC_ARRAYS = {
+    "$TX_RATE": (4,), "$MTR_SPD_LIM": (4,), "$JERK": (4,),
+    "$DYN_MODEL": (10,), "$DYN_FILTER2": (1, 5),
+}
+BUILTINS = ({"TRUE", "FALSE", "NL", "$CNFG_CARE", "$PROG_SPD_OVR", "$CRNT_DATA", "$TIMER"}
+            | STATIC_SCALARS | set(STATIC_ARRAYS))
+
+
+@dataclass(frozen=True)
+class Unavailable:
+    parameter: str
+
+    def __bool__(self):
+        raise PdlError(f"{self.parameter}: N/A нельзя использовать в условии")
+
+
+@dataclass(frozen=True)
+class SystemArray:
+    name: str
+    dimensions: tuple
+
+    def __bool__(self):
+        raise PdlError(f"{self.name}: укажите индекс массива")
 
 
 class Line:
@@ -98,8 +123,10 @@ class Line:
             self.fail(f"ожидается выражение, получено {t}")
         while True:
             if self.take("["):
-                node = ("index", node, self.expr())
-                self.need("]")
+                indices = self.args("]")
+                if not indices:
+                    self.fail("требуется индекс массива")
+                node = ("index", node, indices)
             elif self.take("."):
                 node = ("field", node, self.name())
             else:
@@ -302,6 +329,7 @@ def parse_program(source):
 class Snapshot:
     joints: tuple
     currents: tuple
+    time_s: float | None = None  # successful local physics clock, excluding HOLD
 
 
 @dataclass(frozen=True)
@@ -319,6 +347,8 @@ class Move:
 
 
 def finite_number(x):
+    if isinstance(x, Unavailable):
+        raise PdlError(f"{x.parameter}: N/A нельзя использовать в вычислениях")
     if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
         raise PdlError("ожидается конечное число")
     return x
@@ -348,6 +378,14 @@ class RunLogs:
         self.file_stats = {}
         self.write_observer = None
         self.telemetry = None
+        self.unavailable_parameters = set()
+
+    def note_unavailable(self, parameter):
+        if not self.unavailable_parameters:
+            self.console("PDL: параметры реального контроллера без модели/подтверждённых значений будут записаны как N/A; числовое использование запрещено.\n")
+        self.unavailable_parameters.add(parameter)
+        if self.telemetry is not None:
+            self.telemetry.meta["unavailable_controller_parameters"] = sorted(self.unavailable_parameters)
 
     def open(self, handle, path, mode):
         if not isinstance(path, str) or not isinstance(mode, str):
@@ -418,10 +456,27 @@ class Machine:
         self.elapsed, self.finished, self.line = 0., False, 0
         self.for_ends = {}
         self.snapshot = None
+        self.clock_s = 0.
+        self.timer_origin_s = 0.
         for n, name, expr in program.constants:
             self.line = n
             self.values[name] = self.value(expr)
             self.constants.add(name)
+
+    def missing(self, parameter):
+        self.logs.note_unavailable(parameter)
+        return Unavailable(parameter)
+
+    def system_index(self, array, indices):
+        if len(indices) != len(array.dimensions):
+            raise PdlError(f"{array.name}: требуется {len(array.dimensions)} индекс(а)")
+        numbers = tuple(index_of(i, length)+1 for i,length in zip(indices,array.dimensions))
+        if array.name == "$TIMER":
+            if self.snapshot is None:
+                raise PdlError("$TIMER[1]: нет кадра физической модели")
+            return max(0, int(round((self.clock_s-self.timer_origin_s)*1000.)))
+        label = array.name + "[" + ",".join(map(str,numbers)) + "]"
+        return self.missing(label)
 
     def value(self, node):
         kind, *a = node
@@ -434,6 +489,12 @@ class Machine:
                 return tuple(self.snapshot.joints)
             if a[0] == "$CRNT_DATA":
                 return ({"MTR_CURR": self.snapshot.currents},)
+            if a[0] in STATIC_SCALARS:
+                return self.missing(a[0])
+            if a[0] in STATIC_ARRAYS:
+                return SystemArray(a[0], STATIC_ARRAYS[a[0]])
+            if a[0] == "$TIMER":
+                return SystemArray("$TIMER", (1,))
             v = self.values.get(a[0])
             if v is None:
                 raise PdlError(f"не задана переменная {a[0]}")
@@ -452,9 +513,14 @@ class Machine:
             return tuple(finite_number(self.value(x)) for x in a[0])
         if kind == "index":
             seq = self.value(a[0])
-            if not isinstance(seq, tuple):
-                raise PdlError("индексировать можно JOINTPOS или доступный массив")
-            return seq[index_of(self.value(a[1]), len(seq))]
+            indices = tuple(self.value(i) for i in a[1])
+            if isinstance(seq, SystemArray):
+                return self.system_index(seq,indices)
+            for i in indices:
+                if not isinstance(seq, tuple):
+                    raise PdlError("индексировать можно JOINTPOS или доступный массив")
+                seq = seq[index_of(i,len(seq))]
+            return seq
         if kind == "field":
             obj = self.value(a[0])
             if not isinstance(obj, dict) or a[1] not in obj:
@@ -471,6 +537,11 @@ class Machine:
         if op == "OR":
             return bool(x) or bool(self.value(right))
         y = self.value(right)
+        for v in (x,y):
+            if isinstance(v, SystemArray):
+                raise PdlError(f"{v.name}: укажите индекс массива")
+            if isinstance(v, Unavailable):
+                raise PdlError(f"{v.parameter}: N/A нельзя сравнивать или использовать в вычислениях")
         if op in ("+", "-", "*", "/", "MOD"):
             return finite_number(BIN[op](finite_number(x), finite_number(y)))
         return BIN[op](x, y)
@@ -480,8 +551,18 @@ class Machine:
             if target[1][0] != "var":
                 raise PdlError("вложенная запись в массив не поддерживается")
             name = target[1][1]
+            indices = tuple(self.value(i) for i in target[2])
+            if name == "$TIMER":
+                if len(indices) != 1 or index_of(indices[0],1) != 0 or self.snapshot is None or integer(v) != 0:
+                    raise PdlError("Simulation поддерживает только сброс $TIMER[1] := 0")
+                self.timer_origin_s = self.clock_s
+                return
+            if name in STATIC_ARRAYS:
+                raise PdlError(f"{name}: параметр контроллера только для диагностического чтения")
+            if len(indices) != 1 or self.program.variables.get(name) != "JOINTPOS":
+                raise PdlError("запись разрешена только в одну ось JOINTPOS или сброс TIMER[1]")
             old = list(self.value(target[1]))
-            old[index_of(self.value(target[2]), len(old))] = finite_number(v)
+            old[index_of(indices[0],len(old))] = finite_number(v)
             return self.assign(("var", name), tuple(old))
         name = target[1]
         if name == "$CNFG_CARE":
@@ -496,6 +577,11 @@ class Machine:
             t = self.program.variables.get(name)
             if not t:
                 raise PdlError(f"переменная {name} не объявлена или только для чтения")
+            if isinstance(v, Unavailable):
+                if t not in ("INTEGER","REAL"):
+                    raise PdlError(f"{v.parameter}: N/A можно сохранить только для диагностического вывода числа")
+                self.values[name] = v
+                return
             if t == "INTEGER":
                 v = integer(v)
             elif t == "REAL":
@@ -514,6 +600,10 @@ class Machine:
 
     @staticmethod
     def format_value(x):
+        if isinstance(x, Unavailable):
+            return "N/A"
+        if isinstance(x, SystemArray):
+            raise PdlError(f"{x.name}: укажите индекс массива")
         if isinstance(x, float):
             return format(x, ".12g")
         return str(x)
@@ -523,6 +613,10 @@ class Machine:
             return
         self.snapshot = snapshot
         self.elapsed += dt
+        new_clock = self.elapsed if snapshot.time_s is None else float(snapshot.time_s)
+        if not math.isfinite(new_clock) or new_clock < self.clock_s - 1e-9:
+            raise PdlError("некорректное физическое время TIMER")
+        self.clock_s = new_clock
         if self.elapsed > 3600:
             raise PdlError("достигнут лимит времени программы (1 ч симуляции)")
         if self.wait_motion:

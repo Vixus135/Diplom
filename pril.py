@@ -2823,6 +2823,8 @@ END Demo"""
             vm = Machine(program, logs)
             trace = RunTelemetry(logs.directory, program.name, source, float(self.physics.model.opt.timestep))
             logs.telemetry = trace
+            if logs.unavailable_parameters:
+                trace.meta["unavailable_controller_parameters"] = sorted(logs.unavailable_parameters)
             logs.write_observer = trace.record_write
             self._pdl_vm = vm
             self._pdl_needs_frame = True
@@ -2862,7 +2864,8 @@ END Demo"""
         if self._pdl_needs_frame:
             return
         actual = tuple(j['angle'] for j in r.joints)
-        snapshot = Snapshot(actual, tuple(ax['curr_signed'] for ax in r.r1c4_axes))
+        snapshot = Snapshot(actual, tuple(ax['curr_signed'] for ax in r.r1c4_axes),
+                            time_s=vm.logs.telemetry.time_s)
         def submit(move):
             line = f'PDL строка {move.line}'
             q = self._cart(move.goal.xyz,line) if isinstance(move.goal,Position) else self._checked(move.goal,line)
