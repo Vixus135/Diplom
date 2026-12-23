@@ -79,6 +79,7 @@ from PyQt5.QtCore import QStandardPaths
 from control_runtime import (CommandArbiter, OperatingMode, Ros2ReadOnlyWorker,
                              MOCK_STATE_TOPIC, state_topic_from_environment)
 from scada_system import ScadaSystemMixin, MOTORS
+from motor_thermal import AMBIENT_C, update_motor_temperatures
 from graph_export import save_png
 from diagnostics import build_diagnostics, update_axes
 from scada_panel import ScadaSchemaCanvas
@@ -167,10 +168,10 @@ JOINT_DEFAULTS = {
     #   Axis 3: -50 mm / +150 mm (1300 mm/s) — вертикальный ход
     #   Axis 4: ±2700° (2400°/s) — вращение инструмента
     'SCARA': [
-        {'name': 'J1', 'kind': 'rot', 'angle': 0.0,   'min': -132.0, 'max': 132.0, 'temp': 36.0, 'load': 30.0},
-        {'name': 'J2', 'kind': 'rot', 'angle': 0.0,   'min': -150.0, 'max': 150.0, 'temp': 34.5, 'load': 25.0},
-        {'name': 'J3', 'kind': 'lin', 'angle': 0.0,   'min': -50.0,  'max': 150.0, 'temp': 33.0, 'load': 15.0},
-        {'name': 'J4', 'kind': 'rot', 'angle': 0.0,   'min': -2700.0,'max': 2700.0,'temp': 35.0, 'load': 10.0},
+        {'name': 'J1', 'kind': 'rot', 'angle': 0.0,   'min': -132.0, 'max': 132.0, 'temp': AMBIENT_C, 'load': 30.0},
+        {'name': 'J2', 'kind': 'rot', 'angle': 0.0,   'min': -150.0, 'max': 150.0, 'temp': AMBIENT_C, 'load': 25.0},
+        {'name': 'J3', 'kind': 'lin', 'angle': 0.0,   'min': -50.0,  'max': 150.0, 'temp': AMBIENT_C, 'load': 15.0},
+        {'name': 'J4', 'kind': 'rot', 'angle': 0.0,   'min': -2700.0,'max': 2700.0,'temp': AMBIENT_C, 'load': 10.0},
     ],
     'default': [
         {'name': 'J1', 'kind': 'rot', 'angle': 25.0,  'min': -170.0, 'max': 170.0, 'temp': 36.0, 'load': 30.0},
@@ -1726,6 +1727,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         # Таблица суставов (внизу)
         self.joint_table = QTableWidget(0, 6)
         self.joint_table.setHorizontalHeaderLabels(['Сустав', '° / мм', 'Min', 'Max', 't, °C', 'Нагрузка, %'])
+        self.joint_table.horizontalHeaderItem(4).setToolTip('Расчётная температура обмоток в симуляции; не показание датчика. В режиме ROS 2 — нет данных.')
         self.joint_table.verticalHeader().setVisible(False)
         self.joint_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.joint_table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -3060,6 +3062,7 @@ END Demo"""
         axis_lay = QVBoxLayout(axis_grp)
         self.axis_table = QTableWidget(0, 5)
         self.axis_table.setHorizontalHeaderLabels(['Ось', 'Позиция (°/мм)', 'Скорость', 'Ток (А)', 'Темп (°C)'])
+        self.axis_table.horizontalHeaderItem(4).setToolTip('Расчётная температура обмоток в симуляции; не показание датчика. В режиме ROS 2 — нет данных.')
         self.axis_table.verticalHeader().setVisible(False)
         self.axis_table.setEditTriggers(QTableWidget.NoEditTriggers)
         axis_lay.addWidget(self.axis_table)
@@ -3714,11 +3717,14 @@ END Demo"""
                 j['load']=0.
                 axis.update(pos=j['angle'],speed=0.,curr=.2 if self.drive.isChecked() and r.r1c4_estop else 0.,effort=0.)
         if simulation:
-            for j,axis in zip(r.joints,r.r1c4_axes):
-                # Illustrative first-order thermal model, not sensor readings.
-                target_temp=30+40*(j['load']/100)**2
-                j['temp']+=(target_temp-j['temp'])*.02/90
-                axis['temp']=j['temp']
+            # One independent heat balance per motor. Current/velocity above
+            # are simulated, and heat keeps evolving with the drives stopped.
+            # No thermal update at all in either real feedback mode.
+            update_motor_temperatures(
+                r.joints, r.r1c4_axes, simulation=simulation,
+                powered=bool(self.drive.isChecked() and r.r1c4_estop),
+                dt_s=SIM_DT,
+            )
             r.current_a=sum(axis['curr'] for axis in r.r1c4_axes)
             r.vacuum=4.8 if self.drive.isChecked() and r.r1c4_io['GRIPPER_CLOSED'] else 0.
 
