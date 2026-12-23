@@ -345,6 +345,9 @@ class RunLogs:
         root.mkdir(parents=True, exist_ok=True)
         self.directory = Path(tempfile.mkdtemp(prefix="pdl-", dir=root))
         self.console, self.handles, self.size = console, {}, 0
+        self.file_stats = {}
+        self.write_observer = None
+        self.telemetry = None
 
     def open(self, handle, path, mode):
         if not isinstance(path, str) or not isinstance(mode, str):
@@ -363,20 +366,30 @@ class RunLogs:
         if dest.is_symlink() or any(p == dest for _, p in self.handles.values()):
             raise PdlError("файл уже открыт или является ссылкой")
         self.handles[handle] = (dest.open(modes[mode.upper()], encoding="utf-8", newline=""), dest)
+        if mode.upper() == "W" or name not in self.file_stats:
+            self.file_stats[name] = {"writes": 0, "bytes": dest.stat().st_size, "newlines": 0}
         self.console(f"OPEN FILE {name} → {dest}\n")
 
-    def write(self, handle, text):
+    def write(self, handle, text, context=None):
         self.size += len(text.encode("utf-8"))
         if self.size > 10_000_000:
             raise PdlError("достигнут лимит логов одного запуска (10 МБ)")
         if handle is None:
             self.console(text)
-            return
-        if handle not in self.handles:
-            raise PdlError(f"файл {handle} не открыт")
-        stream, _ = self.handles[handle]
-        stream.write(text)
-        stream.flush()
+            filename = "(console)"
+        else:
+            if handle not in self.handles:
+                raise PdlError(f"файл {handle} не открыт")
+            stream, path = self.handles[handle]
+            stream.write(text)
+            stream.flush()
+            filename = path.name
+            stats = self.file_stats[filename]
+            stats["writes"] += 1
+            stats["bytes"] = path.stat().st_size
+            stats["newlines"] += text.count("\n")
+        if self.write_observer is not None:
+            self.write_observer(filename, text, context or {})
 
     def close(self, handle):
         if handle not in self.handles:
@@ -404,7 +417,7 @@ class Machine:
         self.pc, self.wait, self.wait_motion, self.steps = 0, 0., False, 0
         self.elapsed, self.finished, self.line = 0., False, 0
         self.for_ends = {}
-        self.snapshot = Snapshot((0.,)*4, (0.,)*4)
+        self.snapshot = None
         for n, name, expr in program.constants:
             self.line = n
             self.values[name] = self.value(expr)
@@ -415,6 +428,8 @@ class Machine:
         if kind == "lit":
             return a[0]
         if kind == "var":
+            if a[0] in ("ARM_JNTP", "$CRNT_DATA") and self.snapshot is None:
+                raise PdlError("нет кадра физической модели для чтения в CONST")
             if a[0] == "ARM_JNTP":
                 return tuple(self.snapshot.joints)
             if a[0] == "$CRNT_DATA":
@@ -427,6 +442,8 @@ class Machine:
             name, nodes = a
             vals = tuple(self.value(x) for x in nodes)
             if name == "ARM_JNTP" and vals in ((), (1,)):
+                if self.snapshot is None:
+                    raise PdlError("нет кадра физической модели для чтения в CONST")
                 return tuple(self.snapshot.joints)
             if name == "POS" and len(vals) == 7 and vals[6] == "" and vals[3:6] == (0,0,0):
                 return Position(tuple(finite_number(x) for x in vals[:3]))
@@ -578,7 +595,9 @@ class Machine:
                 elif op == "OPEN":
                     self.logs.open(a[0], self.value(a[1]), self.value(a[2]))
                 elif op == "WRITE":
-                    self.logs.write(a[0], "".join(self.format_value(self.value(v)) for v in a[1]))
+                    self.logs.write(a[0], "".join(self.format_value(self.value(v)) for v in a[1]),
+                                    {"line": self.line, "cycle": self.values.get("CYCLE_COUNT"),
+                                     "sample_count": self.values.get("SAMPLE_COUNT")})
                 elif op == "CLOSE":
                     self.logs.close(a[0])
         except (ValueError, TypeError, ArithmeticError, OSError, KeyError) as exc:

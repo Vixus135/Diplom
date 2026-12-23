@@ -81,6 +81,7 @@ from control_runtime import (CommandArbiter, OperatingMode, Ros2ReadOnlyWorker,
 from scada_system import ScadaSystemMixin, MOTORS
 from motor_thermal import AMBIENT_C, update_motor_temperatures
 from pdl_runtime import Machine, Motion, PdlError, Position, RunLogs, Snapshot, parse_program
+from pdl_telemetry import RunTelemetry
 from graph_export import save_png
 from diagnostics import build_diagnostics, update_axes
 from scada_panel import ScadaSchemaCanvas
@@ -1498,6 +1499,7 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         self._pdl_vm = None
         self._pdl_motion = None
         self._pdl_log_dir = None
+        self._pdl_needs_frame = False
         # SCADA mixin is kept in a separate module; pass the host-owned canvas
         # class explicitly to avoid a circular import back into this file.
         self.ScadaSchemaCanvas = ScadaSchemaCanvas
@@ -2434,7 +2436,11 @@ class RobotTwinApp(ScadaSystemMixin, QMainWindow):
         cdl.addWidget(self.pdl2_console)
         log_controls = QHBoxLayout()
         log_controls.addWidget(b_stop)
-        log_controls.addStretch()
+        self.pdl_trace_status = QLabel('Отсчёты MuJoCo: — · WRITE: —')
+        log_controls.addWidget(self.pdl_trace_status, 1)
+        b_export = QPushButton('Экспорт файла…')
+        b_export.clicked.connect(self._export_pdl_log)
+        log_controls.addWidget(b_export)
         log_controls.addWidget(b_logs)
         cdl.addLayout(log_controls)
         self.pdl2_editor.textChanged.connect(self._pdl2_emulate_run)
@@ -2732,11 +2738,60 @@ END Demo"""
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._pdl_log_dir))):
             self.statusBar().showMessage(str(self._pdl_log_dir))
 
+    def _export_pdl_log(self):
+        import shutil
+        if self._pdl_log_dir is None:
+            self.statusBar().showMessage('Сначала запустите PDL в Simulation.')
+            return
+        try:
+            root = self._pdl_log_dir
+            files = sorted(str(p.relative_to(root)) for p in root.rglob('*')
+                           if p.is_file() and not p.is_symlink() and not p.name.endswith('.tmp'))
+            if not files:
+                self.statusBar().showMessage('В последнем запуске пока нет файлов.')
+                return
+            selected, ok = QInputDialog.getItem(self, 'Экспорт логов последнего запуска',
+                'Выберите файл (telemetry — отдельная запись MuJoCo):', files, 0, False)
+            if not ok:
+                return
+            src = root / selected
+            path, _ = QFileDialog.getSaveFileName(self, 'Сохранить копию лога',
+                src.name, 'Все файлы (*.*)')
+            if not path:
+                return
+            dst = Path(path)
+            if src.resolve() == dst.resolve():
+                self.statusBar().showMessage(f'Файл уже находится здесь: {src}')
+                return
+            shutil.copyfile(src, dst)
+            self.statusBar().showMessage(f'Экспорт: {dst} · {dst.stat().st_size} байт')
+        except OSError as exc:
+            QMessageBox.warning(self, 'Экспорт лога', str(exc))
+
+    def _trace_counts(self, trace):
+        if trace is not None:
+            self.pdl_trace_status.setText(f'Отсчёты MuJoCo: {trace.samples} · WRITE: {trace.writes}')
+
     def _abort_pdl(self, reason='STOP'):
         vm = self._pdl_vm
         self._pdl_vm = self._pdl_motion = None
+        self._pdl_needs_frame = False
         if vm is not None:
             vm.logs.close_all()
+            trace = vm.logs.telemetry
+            if trace is not None:
+                try:
+                    trace.finish(completed=vm.finished, reason=reason, pdl_files=vm.logs.file_stats)
+                except OSError as exc:
+                    self._pdl_console(f'Ошибка сохранения метаданных: {exc}\n')
+                self._trace_counts(trace)
+                self._pdl_console(f'\nMuJoCo: {trace.samples} отсчётов, WRITE: {trace.writes}.\n')
+                if not trace.samples:
+                    self._pdl_console('Нет фактических шагов MuJoCo: сравнивать движение пока нельзя.\n')
+                if not trace.writes:
+                    self._pdl_console('PDL не выполнила WRITE: см. причину остановки ниже.\n')
+            for name, stats in vm.logs.file_stats.items():
+                self._pdl_console(f"{name}: {stats['writes']} WRITE, {stats['newlines']} строк с NL, {stats['bytes']} байт.\n")
             self._pdl_console(f'\nPDL · {reason} · логи: {vm.logs.directory}\n')
 
     def _stop_pdl(self):
@@ -2751,18 +2806,25 @@ END Demo"""
         if self._pdl_vm is not None and source == self._loaded and repr(r.rules) == self._active_rules:
             if self._pdl_motion is not None:
                 self._pdl_motion.resume(actual)
+            self._pdl_needs_frame = True
             self._pdl_console('HOLD → START\n')
             return True
         self._abort_pdl('новый запуск')
         logs = None
+        trace = None
         try:
             program = parse_program(source)
             bounds = parse_rules(r.rules)
             root = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))/'RebelS6'/'pdl_logs'
             logs = RunLogs(root, self._pdl_console)
-            vm = Machine(program, logs)
-            self._pdl_vm = vm
             self._pdl_log_dir = logs.directory
+            vm = Machine(program, logs)
+            trace = RunTelemetry(logs.directory, program.name, source, SIM_DT)
+            logs.telemetry = trace
+            logs.write_observer = trace.record_write
+            self._pdl_vm = vm
+            self._pdl_needs_frame = True
+            self._trace_counts(trace)
             self._loaded, self._active_rules, self._run_bounds = source,repr(r.rules),bounds
             self._previous_xy = self._xyz(actual)[:2]
             self._plan = []
@@ -2772,15 +2834,30 @@ END Demo"""
         except (SyntaxError, ValueError, OSError, ArithmeticError, RecursionError) as exc:
             if logs is not None:
                 logs.close_all()
+            if trace is not None:
+                try:
+                    trace.finish(completed=False, reason=str(exc), pdl_files=logs.file_stats)
+                except OSError:
+                    pass
             self.pdl2_console.setPlainText(f'PDL-001 · {exc}')
             self._alarm(f'PDL-001 · {exc}')
             return False
 
     def _advance_pdl(self, r):
         vm = self._pdl_vm
+        if vm is not None and not (self._physics_enabled and self.physics.available and self.physics.connected):
+            msg = 'PDL-003 · MuJoCo недоступен: выполнение и запись фактических данных остановлены'
+            self._abort_pdl(msg)
+            self._on_mode_changed(2)
+            self._alarm(msg)
+            return
         if vm is None or self._loaded != self._source(r) or repr(r.rules) != self._active_rules:
             self._on_mode_changed(2)
             self.statusBar().showMessage('Программа или правила изменены. Требуется START')
+            return
+        # The idle UI overwrites motor current with its hold estimate. Do not
+        # let PDL read that at START/resume; first obtain a valid physics frame.
+        if self._pdl_needs_frame:
             return
         actual = tuple(j['angle'] for j in r.joints)
         snapshot = Snapshot(actual, tuple(ax['curr'] for ax in r.r1c4_axes))
@@ -3812,6 +3889,9 @@ END Demo"""
                 and max(target_delta, default=0.0) < 0.05)
         )
 
+        # Only a successfully executed MuJoCo step is eligible for a physics log.
+        pdl_physics_dt = None
+        pdl_signed_velocity = None
         # 2. Если включена физика MuJoCo — пропускаем целевые углы через физический движок
         if real_read_only or live_sync:
             # Never synthesize drive current, temperature, load or pneumatic
@@ -3829,7 +3909,12 @@ END Demo"""
                     current = self.physics.data.ctrl[i]
                     target_rad[i] = min(current+step,max(current-step,target_rad[i]))
             self.physics.set_target_positions(target_rad)
+            before_physics_time = float(self.physics.data.time)
             positions, velocities = self.physics.step(self.physics.PHYSICS_SUBSTEPS)
+            if self._pdl_vm is not None and len(positions) == len(velocities) == len(r.joints) == 4:
+                pdl_physics_dt = float(self.physics.data.time) - before_physics_time
+                pdl_signed_velocity = tuple(v*1000. if j['kind']=='lin' else math.degrees(v)
+                                            for j,v in zip(r.joints,velocities))
 
             for i, j in enumerate(r.joints):
                 if i < len(positions):
@@ -3866,6 +3951,37 @@ END Demo"""
             r.current_a=sum(axis['curr'] for axis in r.r1c4_axes)
             r.vacuum=4.8 if self.drive.isChecked() and r.r1c4_io['GRIPPER_CLOSED'] else 0.
 
+        # Record feedback *after* the actual physics and thermal update. Never
+        # log the synthetic HOLD/disabled or real-robot feedback as MuJoCo.
+        vm = self._pdl_vm
+        if simulation and vm is not None and not self._hold_active and motion_enabled:
+            trace = vm.logs.telemetry
+            if trace is not None:
+                try:
+                    if pdl_physics_dt is None:
+                        raise ValueError('нет полного шага MuJoCo')
+                    if self._pdl_needs_frame:
+                        phase = 'initial_feedback' if trace.samples == 0 else 'resume_feedback'
+                    else:
+                        phase = ('move_blocking' if vm.wait_motion else 'move_advance') if self._pdl_motion is not None else ('delay' if vm.wait > 0 else 'run')
+                    trace.record_step(dt=pdl_physics_dt,
+                        actual=tuple(j['angle'] for j in r.joints),
+                        target=tuple(j.get('target',j['angle']) for j in r.joints),
+                        velocity=pdl_signed_velocity,
+                        current=tuple(ax['curr'] for ax in r.r1c4_axes),
+                        effort=tuple(ax['effort'] for ax in r.r1c4_axes),
+                        temperature=tuple(j['temp'] for j in r.joints),
+                        cycle=vm.values.get('CYCLE_COUNT'), pdl_sample=vm.values.get('SAMPLE_COUNT'),
+                        line=vm.line,phase=phase,gen_override=self.gen_ovr_slider.value(),
+                        program_override=vm.values['$PROG_SPD_OVR'])
+                    self._pdl_needs_frame = False
+                    if trace.samples == 1 or trace.samples % 10 == 0:
+                        self._trace_counts(trace)
+                except (OSError,ValueError,TypeError,RuntimeError) as exc:
+                    msg = f'PDL-004 · запись телеметрии: {exc}'
+                    self._abort_pdl(msg)
+                    self._on_mode_changed(2)
+                    self._alarm(msg)
 
         # 3. Прямая кинематика TCP по фактическим углам j['angle']
         a1 = math.radians(r.joints[0]['angle'])
