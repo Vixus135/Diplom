@@ -643,7 +643,9 @@ class Machine:
         if isinstance(x, SystemArray):
             raise PdlError(f"{x.name}: укажите индекс массива")
         if isinstance(x, float):
-            return format(x, ".12g")
+            # Preserve sub-micron differences at nonzero reference positions.
+            short = format(x, ".12g")
+            return short if float(short) == x else repr(float(x))
         return str(x)
 
     def tick(self, dt, snapshot, motion_busy, submit):
@@ -768,9 +770,11 @@ class Motion:
         t = blend_fraction(self.fraction)
         def interp(a,b):
             return tuple(x+(y-x)*t for x,y in zip(a,b))
-        target = interp(self.origin,self.goal)
+        # Use the requested endpoint exactly, independent of approach direction.
+        target = self.goal if self.fraction == 1. else interp(self.origin,self.goal)
         if self.linear:
-            target = (*cart(interp(xyz(self.origin),xyz(self.goal)))[:3],target[3])
+            point = xyz(self.goal) if self.fraction == 1. else interp(xyz(self.origin),xyz(self.goal))
+            target = (*cart(point)[:3],target[3])
         done = self.fraction == 1 and all(abs(x-y) <= .075 for x,y in zip(actual,self.goal))
         if self.fraction == 1 and not done:
             self.settle += dt

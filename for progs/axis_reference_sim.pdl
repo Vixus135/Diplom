@@ -1,0 +1,71 @@
+-- Simulation only. Fixed reference in deg, deg, mm, deg.
+PROGRAM axis_reference_sim PROG_ARM = 1
+CONST
+    cycles = 10
+    settle_ms = 1000
+    offset_deg = 5.0
+    offset_mm = 5.0
+VAR
+    report : INTEGER
+    drift : INTEGER
+    axis : INTEGER
+    cycle : INTEGER
+    center : JOINTPOS
+    low : JOINTPOS
+    high : JOINTPOS
+    q : JOINTPOS
+    q_low : JOINTPOS
+    delta : REAL
+    from_low : REAL
+    from_high : REAL
+    err_low : REAL
+    err_high : REAL
+    unit_name : STRING
+BEGIN
+    center := {0.0, -110.0, 109.53, 0.0}
+    MOVE JOINT TO center
+    DELAY(settle_ms)
+    OPEN FILE drift ('reference_drift.csv', 'w')
+    WRITE drift ('Sample,Time_ms,J1_deg,J2_deg,J3_mm,J4_deg',NL)
+    FOR cycle := 1 TO 100 DO
+        q := ARM_JNTP(1)
+        WRITE drift (cycle, ',', $TIMER[1], ',', q[1], ',', q[2], ',', q[3], ',', q[4], NL)
+        DELAY(20)
+    ENDFOR
+    CLOSE FILE drift
+    OPEN FILE report ('axis_reference.csv', 'w')
+    WRITE report ('Axis,Unit,Cycle,Target,FromLow,FromHigh,ErrorLow,ErrorHigh,Bias,SignedGap,LowJ1,LowJ2,LowJ3,LowJ4,HighJ1,HighJ2,HighJ3,HighJ4',NL)
+    FOR axis := 1 TO 4 DO
+        delta := offset_deg
+        unit_name := 'deg'
+        IF axis = 3 THEN
+            delta := offset_mm
+            unit_name := 'mm'
+        ENDIF
+        low := center
+        high := center
+        low[axis] := center[axis] - delta
+        high[axis] := center[axis] + delta
+        FOR cycle := 1 TO cycles DO
+            MOVE JOINT TO low
+            MOVE JOINT TO center
+            DELAY(settle_ms)
+            q := ARM_JNTP(1)
+            q_low := q
+            from_low := q[axis]
+            MOVE JOINT TO high
+            MOVE JOINT TO center
+            DELAY(settle_ms)
+            q := ARM_JNTP(1)
+            from_high := q[axis]
+            err_low := from_low - center[axis]
+            err_high := from_high - center[axis]
+            WRITE report (axis, ',', unit_name, ',', cycle, ',', center[axis], ',',
+                from_low, ',', from_high, ',', err_low, ',', err_high, ',',
+                (err_low + err_high) / 2.0, ',', err_high - err_low, ',',
+                q_low[1], ',', q_low[2], ',', q_low[3], ',', q_low[4], ',', 
+                q[1], ',', q[2], ',', q[3], ',', q[4], NL)
+        ENDFOR
+    ENDFOR
+    CLOSE FILE report
+END axis_reference_sim
