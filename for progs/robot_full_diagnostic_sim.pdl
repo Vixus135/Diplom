@@ -1,0 +1,88 @@
+-- SIMULATION ONLY. Never deploy to a robot.
+PROGRAM robot_full_diagnostic PROG_ARM = 1
+
+CONST
+    sample_cycles = 8
+    settle_time = 1000
+    sample_period = 250
+
+VAR
+    log : INTEGER
+    cycle_no : INTEGER
+    sample_no : INTEGER
+    actual : JOINTPOS
+    reference : JOINTPOS
+    p1 : JOINTPOS
+    p2 : JOINTPOS
+
+BEGIN
+    $CNFG_CARE := FALSE
+
+    reference := ARM_JNTP(1)
+
+
+    OPEN FILE log ('robot_full_diagnostic_sim.csv', 'w')
+
+    -- Static/configuration snapshot. RB_STATE is a bit mask:
+    -- bit 1: not resumed; bit 2: not calibrated; bit 3: held;
+    -- bit 4: drive off; bit 5: simulate.
+    WRITE log ('SECTION,FIELD,VALUE', NL)
+    WRITE log ('IDENTITY,RB_NAME,', $ARM_DATA[1].RB_NAME, NL)
+    WRITE log ('IDENTITY,RB_MODEL_CODE,', $ARM_DATA[1].RB_MODEL, NL)
+    WRITE log ('IDENTITY,RB_FAMILY,', $ARM_DATA[1].RB_FAMILY, NL)
+    WRITE log ('IDENTITY,RB_VARIANT_MASK,', $ARM_DATA[1].RB_VARIANT, NL)
+    WRITE log ('CONFIG,JOINT_AXES,', $NUM_JNT_AXES, NL)
+    WRITE log ('CONFIG,AUX_AXES,', $NUM_AUX_AXES, NL)
+    WRITE log ('CONFIG,ROBOT_BOARD_CONFIG,', $RBT_CNFG, NL)
+    WRITE log ('CONFIG,ARM_STATE_MASK,', $ARM_DATA[1].RB_STATE, NL)
+    WRITE log ('CONFIG,ARM_SIMULATE,', $CRNT_DATA[1].ARM_SIMU, NL)
+    WRITE log ('CONFIG,ARM_SPEED_OVERRIDE,', $ARM_DATA[1].ARM_SPD_OVR, NL)
+    WRITE log ('CONFIG,ARM_ACCEL_OVERRIDE,', $ARM_DATA[1].ARM_ACC_OVR, NL)
+    WRITE log ('CONFIG,ARM_DECEL_OVERRIDE,', $ARM_DATA[1].ARM_DEC_OVR, NL)
+    WRITE log ('', NL)
+
+    -- Repeated small coordinated motion cycle. Snapshots are taken after
+    -- each completed move and during a stationary dwell at each pose.
+    WRITE log ('Cycle,Pose,Sample,J1,J2,J3,J4,ArmVelocity,ArmSpace,MoveState,MotorCurrent1,MotorCurrent2,MotorCurrent3,MotorCurrent4,ArmStateMask,ArmSimulate,SpeedOverride,AccelOverride,DecelOverride', NL)
+
+    -- Small offsets from the captured current pose. Verify clearances and limits first.
+    p1 := ARM_JNTP(1)
+    p1[1] := reference[1] + 50.0
+    p1[2] := reference[2] - 50.0
+    p1[3] := reference[3] - 20.0
+    p1[4] := reference[4] + 20.0
+
+    p2 := ARM_JNTP(1)
+    p2[1] := reference[1] - 100.0
+    p2[2] := reference[2] + 100.0
+    p2[3] := reference[3] + 20.0
+    p2[4] := reference[4] - 20.0
+
+    FOR cycle_no := 1 TO sample_cycles DO
+        MOVE JOINT TO p1
+        DELAY(settle_time)
+        FOR sample_no := 1 TO 4 DO
+            DELAY(sample_period)
+            actual := ARM_JNTP(1)
+            WRITE log (cycle_no, ',P1,', sample_no, ',',actual[1], ',', actual[2], ',', actual[3], ',', actual[4], ',',$CRNT_DATA[1].ARM_VEL, ',', $CRNT_DATA[1].ARM_SPACE, ',',$CRNT_DATA[1].MOVE_STATE, ',',$CRNT_DATA[1].MTR_CURR[1], ',', $CRNT_DATA[1].MTR_CURR[2], ',',$CRNT_DATA[1].MTR_CURR[3], ',', $CRNT_DATA[1].MTR_CURR[4], ',',$ARM_DATA[1].RB_STATE, ',', $CRNT_DATA[1].ARM_SIMU, ',',$ARM_DATA[1].ARM_SPD_OVR, ',', $ARM_DATA[1].ARM_ACC_OVR, ',',$ARM_DATA[1].ARM_DEC_OVR, NL)
+        ENDFOR
+
+        MOVE JOINT TO p2
+        DELAY(settle_time)
+        FOR sample_no := 1 TO 4 DO
+            DELAY(sample_period)
+            actual := ARM_JNTP(1)
+            WRITE log (cycle_no, ',P2,', sample_no, ',',actual[1], ',', actual[2], ',', actual[3], ',', actual[4], ',',$CRNT_DATA[1].ARM_VEL, ',', $CRNT_DATA[1].ARM_SPACE, ',',$CRNT_DATA[1].MOVE_STATE, ',',$CRNT_DATA[1].MTR_CURR[1], ',', $CRNT_DATA[1].MTR_CURR[2], ',',$CRNT_DATA[1].MTR_CURR[3], ',', $CRNT_DATA[1].MTR_CURR[4], ',',$ARM_DATA[1].RB_STATE, ',', $CRNT_DATA[1].ARM_SIMU, ',',$ARM_DATA[1].ARM_SPD_OVR, ',', $ARM_DATA[1].ARM_ACC_OVR, ',',$ARM_DATA[1].ARM_DEC_OVR, NL)
+        ENDFOR
+
+        MOVE JOINT TO reference
+        DELAY(settle_time)
+        FOR sample_no := 1 TO 4 DO
+            DELAY(sample_period)
+            actual := ARM_JNTP(1)
+            WRITE log (cycle_no, ',REF,', sample_no, ',',actual[1], ',', actual[2], ',', actual[3], ',', actual[4], ',',$CRNT_DATA[1].ARM_VEL, ',', $CRNT_DATA[1].ARM_SPACE, ',',$CRNT_DATA[1].MOVE_STATE, ',',$CRNT_DATA[1].MTR_CURR[1], ',', $CRNT_DATA[1].MTR_CURR[2], ',',$CRNT_DATA[1].MTR_CURR[3], ',', $CRNT_DATA[1].MTR_CURR[4], ',',$ARM_DATA[1].RB_STATE, ',', $CRNT_DATA[1].ARM_SIMU, ',',$ARM_DATA[1].ARM_SPD_OVR, ',', $ARM_DATA[1].ARM_ACC_OVR, ',',$ARM_DATA[1].ARM_DEC_OVR, NL)
+        ENDFOR
+    ENDFOR
+
+    CLOSE FILE log
+END robot_full_diagnostic

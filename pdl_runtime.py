@@ -22,13 +22,16 @@ BIN = {"=": operator.eq, "<>": operator.ne, "<": operator.lt, ">": operator.gt,
 TYPES = {"INTEGER", "REAL", "BOOLEAN", "JOINTPOS", "POSITION", "STRING"}
 # Only the explicit diagnostic subset of the controller parameter arrays.
 # These are supported index ranges for Simulation, NOT controller dimensions.
-STATIC_SCALARS = {"$IPERIOD", "$DYN_GAIN", "$TOOL_MASS"}
+ARM_UNKNOWN = {"RB_MODEL", "RB_FAMILY", "RB_VARIANT", "RB_STATE",
+               "ARM_SPD_OVR", "ARM_ACC_OVR", "ARM_DEC_OVR"}
+SIM_CONFIG = {"$NUM_JNT_AXES": 4, "$NUM_AUX_AXES": 0}
+STATIC_SCALARS = {"$RBT_CNFG", "$IPERIOD", "$DYN_GAIN", "$TOOL_MASS"}
 STATIC_ARRAYS = {
     "$TX_RATE": (4,), "$MTR_SPD_LIM": (4,), "$JERK": (4,),
     "$DYN_MODEL": (10,), "$DYN_FILTER2": (1, 5),
 }
 BUILTINS = ({"TRUE", "FALSE", "NL", "$CNFG_CARE", "$PROG_SPD_OVR", "$CRNT_DATA", "$TIMER"}
-            | STATIC_SCALARS | set(STATIC_ARRAYS))
+            | {"$ARM_DATA"} | set(SIM_CONFIG) | STATIC_SCALARS | set(STATIC_ARRAYS))
 
 
 @dataclass(frozen=True)
@@ -149,8 +152,30 @@ class Program:
 def parse_program(source):
     if len(source) > 250_000:
         raise SyntaxError("Программа слишком большая")
-    lines = [Line(n, s) for n, s in enumerate(source.lstrip("\ufeff").splitlines(), 1)]
-    lines = [l for l in lines if l.tokens]
+    # Tokenize physical lines first so strings and comments cannot affect nesting.
+    lines = []
+    pending = None
+    closing = []
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    for n, raw in enumerate(source.lstrip("\ufeff").splitlines(), 1):
+        part = Line(n, raw)
+        if not part.tokens:
+            continue
+        if pending is None:
+            pending = part
+        else:
+            pending.tokens.extend(part.tokens)
+        for token in part.tokens:
+            if token in pairs:
+                closing.append(pairs[token])
+            elif token in (")", "]", "}"):
+                if not closing or closing.pop() != token:
+                    part.fail(f"неожиданная скобка {token}")
+        if not closing:
+            lines.append(pending)
+            pending = None
+    if pending is not None:
+        pending.fail(f"ожидается {closing[-1]}")
     if not lines:
         raise SyntaxError("Нет программы")
     header = lines.pop(0)
@@ -489,7 +514,16 @@ class Machine:
             if a[0] == "ARM_JNTP":
                 return tuple(self.snapshot.joints)
             if a[0] == "$CRNT_DATA":
-                return ({"MTR_CURR": self.snapshot.currents},)
+                return ({"MTR_CURR": self.snapshot.currents, "ARM_SIMU": True,
+                         **{key: Unavailable("$CRNT_DATA[1]." + key)
+                            for key in ("ARM_VEL", "ARM_SPACE", "MOVE_STATE")}},)
+            if a[0] in SIM_CONFIG:
+                return SIM_CONFIG[a[0]]
+            if a[0] == "$ARM_DATA":
+                # Keep controller identity codes and overrides distinct from program speed.
+                return ({"RB_NAME": "COMAU Rebel-S6 (SIM)", **{
+                    key: Unavailable("$ARM_DATA[1]." + key) for key in ARM_UNKNOWN
+                }},)
             if a[0] in STATIC_SCALARS:
                 return self.missing(a[0])
             if a[0] in STATIC_ARRAYS:
@@ -526,7 +560,10 @@ class Machine:
             obj = self.value(a[0])
             if not isinstance(obj, dict) or a[1] not in obj:
                 raise PdlError(f"неизвестное поле {a[1]}")
-            return obj[a[1]]
+            field = obj[a[1]]
+            if isinstance(field, Unavailable):
+                return self.missing(field.parameter)
+            return field
         if kind == "unary":
             op, n = a
             x = self.value(n)

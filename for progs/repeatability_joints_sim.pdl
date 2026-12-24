@@ -1,0 +1,67 @@
+-- SIMULATION ONLY. Never deploy to a robot.
+PROGRAM repeatability_joints PROG_ARM = 1
+
+CONST
+    total_cycles = 10
+    settle_time = 1000
+
+VAR
+    log : INTEGER
+    cycle : INTEGER
+    point_id : INTEGER
+    actual : JOINTPOS
+    p1 : JOINTPOS
+    p2 : JOINTPOS
+    p3 : JOINTPOS
+
+BEGIN
+    $CNFG_CARE := FALSE
+
+    p1 := ARM_JNTP(1)
+    p1[1] := 20.0
+    p1[2] := -100.0
+    p1[3] := 60.0
+    p1[4] := 0.0
+
+    p2 := ARM_JNTP(1)
+    p2[1] := 50.0
+    p2[2] := -110.0
+    p2[3] := 150.0
+    p2[4] := 10.0
+
+    p3 := ARM_JNTP(1)
+    p3[1] := 80.0
+    p3[2] := -120.0
+    p3[3] := -40.0  -- SIM only, original -60 mm outside range
+    p3[4] := 20.0
+
+    OPEN FILE log ('repeatability_joints_sim.csv', 'w')
+    WRITE log ('Cycle,Point,J1,J2,J3,J4', NL)
+
+    FOR cycle := 1 TO total_cycles DO
+
+        MOVE JOINT TO p1
+        DELAY(settle_time)
+        actual := ARM_JNTP(1)
+        WRITE log (cycle, ',1,',
+                   actual[1], ',', actual[2], ',',
+                   actual[3], ',', actual[4], NL)
+
+        MOVE JOINT TO p2
+        DELAY(settle_time)
+        actual := ARM_JNTP(1)
+        WRITE log (cycle, ',2,',
+                   actual[1], ',', actual[2], ',',
+                   actual[3], ',', actual[4], NL)
+
+        MOVE JOINT TO p3
+        DELAY(settle_time)
+        actual := ARM_JNTP(1)
+        WRITE log (cycle, ',3,',
+                   actual[1], ',', actual[2], ',',
+                   actual[3], ',', actual[4], NL)
+
+    ENDFOR
+
+    CLOSE FILE log
+END repeatability_joints
