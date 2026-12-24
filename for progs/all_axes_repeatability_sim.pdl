@@ -1,0 +1,42 @@
+-- Simulation only. Nominal absolute poses reconstructed from real CSV.
+PROGRAM all_axes_repeatability_sim PROG_ARM = 1
+CONST
+    cycles = 10
+    settle_ms = 1000
+VAR
+    cycle : INTEGER
+    log : INTEGER
+    q : JOINTPOS
+    center : JOINTPOS
+    p1 : JOINTPOS
+    p2 : JOINTPOS
+    p3 : JOINTPOS
+BEGIN
+    center := {0.0, -110.0, 109.53, 0.0}
+    p1 := {3.0, -113.0, 112.53, 50.0}
+    p2 := {-3.0, -107.0, 106.53, -50.0}
+    p3 := {1.5, -108.5, 111.03, 35.0}
+    MOVE JOINT TO center
+    DELAY(settle_ms)
+    OPEN FILE log ('all_axes_repeatability.csv', 'w')
+    WRITE log ('Cycle,Point,J1,J2,J3,J4', NL)
+    FOR cycle := 1 TO cycles DO
+        MOVE JOINT TO p1
+        DELAY(settle_ms)
+        q := ARM_JNTP(1)
+        WRITE log (cycle, ',P1,', q[1], ',', q[2], ',', q[3], ',', q[4], NL)
+        MOVE JOINT TO p2
+        DELAY(settle_ms)
+        q := ARM_JNTP(1)
+        WRITE log (cycle, ',P2,', q[1], ',', q[2], ',', q[3], ',', q[4], NL)
+        MOVE JOINT TO p3
+        DELAY(settle_ms)
+        q := ARM_JNTP(1)
+        WRITE log (cycle, ',P3,', q[1], ',', q[2], ',', q[3], ',', q[4], NL)
+        MOVE JOINT TO center
+        DELAY(settle_ms)
+        q := ARM_JNTP(1)
+        WRITE log (cycle, ',CENTER,', q[1], ',', q[2], ',', q[3], ',', q[4], NL)
+    ENDFOR
+    CLOSE FILE log
+END all_axes_repeatability_sim
