@@ -84,9 +84,9 @@ dev = ["dev"]
 
 [tasks]
 # === Запуск приложения ===
-app = "python pril.py"
-gui = "python pril.py"
-start = "python pril.py"
+app = "python br_connection.py"
+gui = "python br_connection.py"
+start = "python br_connection.py"
 
 # === Запуск с mock-драйвером (для разработки без робота) ===
 # Запускает mock_driver.py в фоне + GUI приложение
