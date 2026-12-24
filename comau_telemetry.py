@@ -1,6 +1,6 @@
 """Versioned, receive-only COMAU/B&R UDP telemetry contract.
 
-No ROS dependency, no socket writes. RBT2 observes both process images, never commands them.
+No ROS dependency, no socket writes. RBT2/RBT3 observe both process images, never commands them.
 """
 from __future__ import annotations
 
@@ -30,6 +30,10 @@ FULL_HEADER = struct.Struct("!4sBBHII")
 PDO_IMAGE = struct.Struct("!B15i3B")
 FULL_FRAME_SIZE = FULL_HEADER.size + 2 * PDO_IMAGE.size
 FULL_FLAGS = LINK_OK | MODULE_OK | MOCK
+DIAG_MAGIC = b"RBT3"
+DIAG_VERSION = 3
+DIAG_TAIL = struct.Struct("!BBHII")
+DIAG_FRAME_SIZE = FULL_FRAME_SIZE + DIAG_TAIL.size
 JOINT_NAMES = ("joint_a1", "joint_a2", "joint_a3", "joint_a4")
 STALE_S = 0.5
 DISCONNECTED_S = 2.0
@@ -59,12 +63,42 @@ class PdoImages:
 
 
 @dataclass(frozen=True)
+class BusDiagnostics:
+    mapping_mask: int
+    values_mask: int
+    failed_cycle_count: int
+    task_scans: int
+
+    def validate(self, flags):
+        _integer(self.mapping_mask, 0, 31, "diagnostic mapping mask")
+        _integer(self.values_mask, 0, 15, "diagnostic value mask")
+        _integer(self.failed_cycle_count, 0, MASK32, "failed cycle count")
+        _integer(self.task_scans, 0, MASK32, "task scans")
+        if (self.values_mask & ~self.mapping_mask or
+                (self.values_mask & 3) != (flags & 3) or
+                (not self.mapping_mask & 16 and self.failed_cycle_count)):
+            raise ProtocolError("inconsistent diagnostic mapping, values or flags")
+
+    def as_dict(self):
+        names = ("link_ok", "module_ok", "cycle_ok", "sync_ok")
+        return {
+            **{name: (bool(self.values_mask & (1 << i)) if self.mapping_mask & (1 << i) else None)
+               for i, name in enumerate(names)},
+            "failed_cycle_count": self.failed_cycle_count if self.mapping_mask & 16 else None,
+            "task_scans": self.task_scans,
+            "mapping_mask": self.mapping_mask,
+            "mapping_only_not_hardware_validated": True,
+        }
+
+
+@dataclass(frozen=True)
 class Frame:
     session: int
     sequence: int
     flags: int
     raw: tuple[int, int, int, int]
     pdo: PdoImages | None = None
+    diagnostics: BusDiagnostics | None = None
 
     @property
     def valid(self) -> bool:
@@ -78,6 +112,8 @@ class Frame:
 def encode(frame: Frame) -> bytes:
     if frame.pdo is not None:
         return encode_full(frame)
+    if frame.diagnostics is not None:
+        raise ProtocolError("bus diagnostics require a full PDO frame")
     _integer(frame.session, 1, MASK32, "session")
     _integer(frame.sequence, 0, MASK32, "sequence")
     _integer(frame.flags, 0, KNOWN_FLAGS, "flags")
@@ -95,7 +131,7 @@ def encode_full(frame: Frame) -> bytes:
     _integer(frame.sequence, 0, MASK32, "sequence")
     _integer(frame.flags, 0, KNOWN_FLAGS, "flags")
     if frame.pdo is None or frame.flags & ~FULL_FLAGS:
-        raise ProtocolError("RBT2 is diagnostic only; sample_valid prohibited")
+        raise ProtocolError("RBT2/RBT3 are diagnostic only; sample_valid prohibited")
     images = (frame.pdo.plc_to_comau, frame.pdo.comau_to_plc)
     for image in images:
         if len(image) != 19:
@@ -105,23 +141,40 @@ def encode_full(frame: Frame) -> bytes:
             _integer(value, lo, hi, f"PDO[{i}]")
     if tuple(frame.raw) != tuple(images[1][7:11]):
         raise ProtocolError("raw J1..J4 must match 0x201B..0x201E")
-    return FULL_HEADER.pack(FULL_MAGIC, FULL_VERSION, frame.flags, 0,
-                            frame.session, frame.sequence) + b"".join(PDO_IMAGE.pack(*v) for v in images)
+    magic, version, tail = FULL_MAGIC, FULL_VERSION, b""
+    if frame.diagnostics is not None:
+        d = frame.diagnostics
+        d.validate(frame.flags)
+        magic, version = DIAG_MAGIC, DIAG_VERSION
+        tail = DIAG_TAIL.pack(d.mapping_mask, d.values_mask, 0, d.failed_cycle_count, d.task_scans)
+    return (FULL_HEADER.pack(magic, version, frame.flags, 0,
+                            frame.session, frame.sequence)
+            + b"".join(PDO_IMAGE.pack(*v) for v in images) + tail)
 
 
 def decode_full(payload: bytes) -> Frame:
-    if len(payload) != FULL_FRAME_SIZE:
-        raise ProtocolError(f"expected {FULL_FRAME_SIZE} bytes")
+    is_diag = payload[:4] == DIAG_MAGIC
+    expected_size = DIAG_FRAME_SIZE if is_diag else FULL_FRAME_SIZE
+    if len(payload) != expected_size:
+        raise ProtocolError(f"expected {expected_size} bytes")
     magic, version, flags, reserved, session, sequence = FULL_HEADER.unpack_from(payload)
-    if magic != FULL_MAGIC or version != FULL_VERSION or reserved or not session or flags & ~FULL_FLAGS:
-        raise ProtocolError("invalid RBT2 header or diagnostic flags")
+    expected_magic, expected_version = (DIAG_MAGIC, DIAG_VERSION) if is_diag else (FULL_MAGIC, FULL_VERSION)
+    if magic != expected_magic or version != expected_version or reserved or not session or flags & ~FULL_FLAGS:
+        raise ProtocolError("invalid full PDO header or diagnostic flags")
     tx = PDO_IMAGE.unpack_from(payload, FULL_HEADER.size)
     rx = PDO_IMAGE.unpack_from(payload, FULL_HEADER.size + PDO_IMAGE.size)
-    return Frame(session, sequence, flags, tuple(rx[7:11]), PdoImages(tx, rx))
+    diagnostics = None
+    if is_diag:
+        mapping, values, reserved, failed, scans = DIAG_TAIL.unpack_from(payload, FULL_FRAME_SIZE)
+        if reserved:
+            raise ProtocolError("nonzero diagnostic reserved field")
+        diagnostics = BusDiagnostics(mapping, values, failed, scans)
+        diagnostics.validate(flags)
+    return Frame(session, sequence, flags, tuple(rx[7:11]), PdoImages(tx, rx), diagnostics)
 
 
 def decode(payload: bytes) -> Frame:
-    if payload[:4] == FULL_MAGIC:
+    if payload[:4] in (FULL_MAGIC, DIAG_MAGIC):
         return decode_full(payload)
     if len(payload) != FRAME_SIZE:
         raise ProtocolError(f"expected {FRAME_SIZE} bytes")
@@ -295,6 +348,7 @@ class TelemetryGate:
         elif age is not None and age > STALE_S and state in ("VALID", "RAW_ONLY", "PDO_DIAGNOSTIC"):
             state, detail = "STALE", "no accepted packet for more than 0.5 s"
         frame = self.latest
+        diagnostics = frame.diagnostics.as_dict() if frame and frame.diagnostics else None
         return {
             "source": "MOCK" if self.mock else "PLC",
             "state": state,
@@ -303,8 +357,9 @@ class TelemetryGate:
             "sequence": self.sequence,
             "packet_age_s": age,
             "valid_sample_age_s": valid_age,
-            "link_ok": bool(frame.flags & LINK_OK) if frame else None,
-            "module_ok": bool(frame.flags & MODULE_OK) if frame else None,
+            "link_ok": diagnostics["link_ok"] if diagnostics is not None else (bool(frame.flags & LINK_OK) if frame else None),
+            "module_ok": diagnostics["module_ok"] if diagnostics is not None else (bool(frame.flags & MODULE_OK) if frame else None),
+            "bus_diagnostics": diagnostics,
             "sample_valid": bool(frame.flags & SAMPLE_VALID) if frame else None,
             "raw": list(frame.raw) if frame else None,
             "pdo": frame.pdo.as_dict() if frame and frame.pdo is not None else None,

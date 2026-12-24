@@ -30,15 +30,24 @@ static void put_image(uint8_t *out, const int32_t values[BR_TEL_CHANNELS])
 int br_tel_encode(uint8_t out[BR_TEL_SIZE], uint32_t session,
                   uint32_t sequence, uint8_t flags,
                   const int32_t tx[BR_TEL_CHANNELS],
-                  const int32_t rx[BR_TEL_CHANNELS])
+                  const int32_t rx[BR_TEL_CHANNELS],
+                  uint8_t diag_map, uint8_t diag_values,
+                  uint32_t failed_cycles, uint32_t task_scans)
 {
     if (!out || !tx || !rx || !session || (flags & ~3u) ||
-        !fits_bytes(tx) || !fits_bytes(rx)) return 0;
-    out[0] = 'R'; out[1] = 'B'; out[2] = 'T'; out[3] = '2';
-    out[4] = 2; out[5] = flags; out[6] = 0; out[7] = 0;
+        !fits_bytes(tx) || !fits_bytes(rx) || (diag_map & ~31u) ||
+        (diag_values & ~15u) || (diag_values & ~diag_map) ||
+        (flags != (diag_values & 3u)) || (!(diag_map & 16u) && failed_cycles)) return 0;
+    out[0] = 'R'; out[1] = 'B'; out[2] = 'T'; out[3] = '3';
+    out[4] = 3; out[5] = flags; out[6] = 0; out[7] = 0;
     put_u32(out + 8, session);
     put_u32(out + 12, sequence);
     put_image(out + 16, tx);
     put_image(out + 80, rx);
+    out[144] = diag_map;
+    out[145] = diag_values;
+    out[146] = 0; out[147] = 0;
+    put_u32(out + 148, failed_cycles);
+    put_u32(out + 152, task_scans);
     return 1;
 }

@@ -1,4 +1,4 @@
-"""Receive-only console display of fresh RBT2 snapshots (no ROS required)."""
+"""Receive-only console display of fresh RBT2/RBT3 snapshots (no ROS required)."""
 import argparse
 import json
 import time

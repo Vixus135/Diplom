@@ -1,5 +1,5 @@
 /*
- * COMAU full PDO telemetry v2, diagnostic TX ONLY, for review in AS 4.5.
+ * COMAU full PDO telemetry v3, diagnostic TX ONLY, for review in AS 4.5.
  * No receive FB, no motion command, no write to any mapped I/O.
  * SAMPLE_VALID remains false until the COMAU producer is independently verified.
  * FUB signatures match the AsUDP declarations in the supplied rebelS1 archive.
@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "br_telemetry_frame.h"
+#include "diagnostic_mapping.h"
 
 enum {
     TEL_IDLE = 0, TEL_OPEN = 10, TEL_OPEN_RESET = 11,
@@ -140,6 +141,15 @@ static void capture_pdo(void)
     tel_comau_to_plc_raw[16] = (DINT)Robot.EPLInterface.OutFlag1_l2024In; /* 0x2024 */
     tel_comau_to_plc_raw[17] = (DINT)Robot.EPLInterface.OutFlag2_l2025In; /* 0x2025 */
     tel_comau_to_plc_raw[18] = (DINT)Robot.EPLInterface.DO2_l2026ln; /* 0x2026 */
+    tel_diag_map_mask = (USINT)BR_DIAG_MAP_MASK;
+    tel_diag_value_mask = 0;
+    if (comau_link_ok) tel_diag_value_mask |= 1u;
+    if (comau_module_ok) tel_diag_value_mask |= 2u;
+    if (comau_cycle_ok) tel_diag_value_mask |= 4u;
+    if (comau_sync_ok) tel_diag_value_mask |= 8u;
+    tel_diag_value_mask &= tel_diag_map_mask;
+    tel_failed_cycles = (tel_diag_map_mask & 16u) ? comau_failed_cycle_count : 0u;
+    tel_task_scans = (UDINT)(uint32_t)(tel_task_scans + 1u);
 }
 
 static int make_packet(void)
@@ -151,12 +161,13 @@ static int make_packet(void)
         tx[i] = (int32_t)tel_plc_to_comau_raw[i];
         rx[i] = (int32_t)tel_comau_to_plc_raw[i];
     }
-    if (comau_link_ok) flags |= BR_TEL_LINK_OK;
-    if (comau_module_ok) flags |= BR_TEL_MODULE_OK;
+    flags = (uint8_t)(tel_diag_value_mask & 3u);
     /* No SAMPLE_VALID: the real COMAU cyclic producer is not yet verified. */
     tel_last_flags = (USINT)flags;
     return br_tel_encode((uint8_t *)tel_packet, (uint32_t)tel_active_session,
-                         (uint32_t)tel_sequence, flags, tx, rx);
+                         (uint32_t)tel_sequence, flags, tx, rx,
+                         (uint8_t)tel_diag_map_mask, (uint8_t)tel_diag_value_mask,
+                         (uint32_t)tel_failed_cycles, (uint32_t)tel_task_scans);
 }
 
 void _INIT ProgramInit(void)
@@ -169,6 +180,8 @@ void _INIT ProgramInit(void)
     tel_error_stage = tel_error_code = tel_close_error = 0;
     tel_busy_cycles = tel_sent_count = tel_sequence = tel_last_session = 0;
     tel_last_flags = 0;
+    tel_task_scans = tel_failed_cycles = 0;
+    tel_diag_map_mask = tel_diag_value_mask = 0;
     tel_socket_ident = 0;
     tel_countdown = 0;
     tel_stop = tel_open_started = tel_send_started = 0;
