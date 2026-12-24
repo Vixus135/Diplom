@@ -1,6 +1,6 @@
 """Versioned, receive-only COMAU/B&R UDP telemetry contract.
 
-No ROS dependency, no socket writes and no physical command representation.
+No ROS dependency, no socket writes. RBT2 observes both process images, never commands them.
 """
 from __future__ import annotations
 
@@ -24,6 +24,12 @@ KNOWN_FLAGS = LINK_OK | MODULE_OK | SAMPLE_VALID | MOCK
 VALID_FLAGS = LINK_OK | MODULE_OK | SAMPLE_VALID
 WIRE = struct.Struct("!4sBBHII4i")
 FRAME_SIZE = WIRE.size
+FULL_MAGIC = b"RBT2"
+FULL_VERSION = 2
+FULL_HEADER = struct.Struct("!4sBBHII")
+PDO_IMAGE = struct.Struct("!B15i3B")
+FULL_FRAME_SIZE = FULL_HEADER.size + 2 * PDO_IMAGE.size
+FULL_FLAGS = LINK_OK | MODULE_OK | MOCK
 JOINT_NAMES = ("joint_a1", "joint_a2", "joint_a3", "joint_a4")
 STALE_S = 0.5
 DISCONNECTED_S = 2.0
@@ -41,15 +47,28 @@ def _integer(value, lo, hi, label):
 
 
 @dataclass(frozen=True)
+class PdoImages:
+    plc_to_comau: tuple[int, ...]
+    comau_to_plc: tuple[int, ...]
+
+    def as_dict(self):
+        return {
+            "plc_to_comau": {f"0x{0x2001+i:04X}": v for i, v in enumerate(self.plc_to_comau)},
+            "comau_to_plc": {f"0x{0x2014+i:04X}": v for i, v in enumerate(self.comau_to_plc)},
+        }
+
+
+@dataclass(frozen=True)
 class Frame:
     session: int
     sequence: int
     flags: int
     raw: tuple[int, int, int, int]
+    pdo: PdoImages | None = None
 
     @property
     def valid(self) -> bool:
-        return (self.flags & VALID_FLAGS) == VALID_FLAGS
+        return self.pdo is None and (self.flags & VALID_FLAGS) == VALID_FLAGS
 
     @property
     def is_mock(self) -> bool:
@@ -57,6 +76,8 @@ class Frame:
 
 
 def encode(frame: Frame) -> bytes:
+    if frame.pdo is not None:
+        return encode_full(frame)
     _integer(frame.session, 1, MASK32, "session")
     _integer(frame.sequence, 0, MASK32, "sequence")
     _integer(frame.flags, 0, KNOWN_FLAGS, "flags")
@@ -68,7 +89,40 @@ def encode(frame: Frame) -> bytes:
                      frame.sequence, *frame.raw)
 
 
+def encode_full(frame: Frame) -> bytes:
+    # Offline codec only. No PLC sender/command interface.
+    _integer(frame.session, 1, MASK32, "session")
+    _integer(frame.sequence, 0, MASK32, "sequence")
+    _integer(frame.flags, 0, KNOWN_FLAGS, "flags")
+    if frame.pdo is None or frame.flags & ~FULL_FLAGS:
+        raise ProtocolError("RBT2 is diagnostic only; sample_valid prohibited")
+    images = (frame.pdo.plc_to_comau, frame.pdo.comau_to_plc)
+    for image in images:
+        if len(image) != 19:
+            raise ProtocolError("expected 19 entries per PDO image")
+        for i, value in enumerate(image):
+            lo, hi = (0, 255) if i == 0 or i >= 16 else (-(1 << 31), (1 << 31) - 1)
+            _integer(value, lo, hi, f"PDO[{i}]")
+    if tuple(frame.raw) != tuple(images[1][7:11]):
+        raise ProtocolError("raw J1..J4 must match 0x201B..0x201E")
+    return FULL_HEADER.pack(FULL_MAGIC, FULL_VERSION, frame.flags, 0,
+                            frame.session, frame.sequence) + b"".join(PDO_IMAGE.pack(*v) for v in images)
+
+
+def decode_full(payload: bytes) -> Frame:
+    if len(payload) != FULL_FRAME_SIZE:
+        raise ProtocolError(f"expected {FULL_FRAME_SIZE} bytes")
+    magic, version, flags, reserved, session, sequence = FULL_HEADER.unpack_from(payload)
+    if magic != FULL_MAGIC or version != FULL_VERSION or reserved or not session or flags & ~FULL_FLAGS:
+        raise ProtocolError("invalid RBT2 header or diagnostic flags")
+    tx = PDO_IMAGE.unpack_from(payload, FULL_HEADER.size)
+    rx = PDO_IMAGE.unpack_from(payload, FULL_HEADER.size + PDO_IMAGE.size)
+    return Frame(session, sequence, flags, tuple(rx[7:11]), PdoImages(tx, rx))
+
+
 def decode(payload: bytes) -> Frame:
+    if payload[:4] == FULL_MAGIC:
+        return decode_full(payload)
     if len(payload) != FRAME_SIZE:
         raise ProtocolError(f"expected {FRAME_SIZE} bytes")
     magic, version, flags, reserved, session, sequence, *raw = WIRE.unpack(payload)
@@ -214,6 +268,9 @@ class TelemetryGate:
         self.sequence = frame.sequence
         self.latest = frame
         self.last_packet_s = now
+        if frame.pdo is not None:
+            self.state, self.detail = "PDO_DIAGNOSTIC", "raw process images only; COMAU producer/units not verified"
+            return True, None
         if not frame.valid:
             self.state, self.detail = "INVALID", "LinkOk/ModuleOk/sample_valid not all true"
             return True, None
@@ -235,7 +292,7 @@ class TelemetryGate:
         state, detail = self.state, self.detail
         if age is not None and age > DISCONNECTED_S:
             state, detail = "DISCONNECTED", "no accepted packet for more than 2 s"
-        elif age is not None and age > STALE_S and state in ("VALID", "RAW_ONLY"):
+        elif age is not None and age > STALE_S and state in ("VALID", "RAW_ONLY", "PDO_DIAGNOSTIC"):
             state, detail = "STALE", "no accepted packet for more than 0.5 s"
         frame = self.latest
         return {
@@ -250,6 +307,8 @@ class TelemetryGate:
             "module_ok": bool(frame.flags & MODULE_OK) if frame else None,
             "sample_valid": bool(frame.flags & SAMPLE_VALID) if frame else None,
             "raw": list(frame.raw) if frame else None,
+            "pdo": frame.pdo.as_dict() if frame and frame.pdo is not None else None,
+            "pdo_diagnostic_only": bool(frame and frame.pdo is not None),
             "rejected": self.rejected,
         }
 

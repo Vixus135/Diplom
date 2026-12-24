@@ -44,11 +44,14 @@ def main():
         state_pub = (node.create_publisher(JointState, state_topic, qos_profile_sensor_data)
                      if gate.calibration is not None else None)
         status_pub = node.create_publisher(String, status_topic, 10)
+        pdo_topic = "/comau/mock_pdo_snapshot" if mock else "/comau/pdo_snapshot"
+        pdo_pub = node.create_publisher(String, pdo_topic, qos_profile_sensor_data)
+        last_pdo_key = None
         last_status = 0.0
         last_state = None
 
         def tick():
-            nonlocal last_status, last_state
+            nonlocal last_status, last_state, last_pdo_key
             positions = receiver.poll()
             now = time.monotonic()
             if positions is not None and state_pub is not None:
@@ -62,6 +65,15 @@ def main():
                 msg.effort = []
                 state_pub.publish(msg)
             status = gate.status(now)
+            key = (status["session"], status["sequence"])
+            if (status["pdo"] is not None and status["state"] == "PDO_DIAGNOSTIC"
+                    and key != last_pdo_key):
+                # Fresh raw observation, even if LinkOk/ModuleOk false.
+                # Not a valid pose, not a command, no synchronized timestamp.
+                msg = String()
+                msg.data = json.dumps(status, allow_nan=False)
+                pdo_pub.publish(msg)
+                last_pdo_key = key
             if status["state"] != last_state or now - last_status >= 0.2:
                 msg = String()
                 msg.data = json.dumps(status, allow_nan=False)
